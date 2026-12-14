@@ -137,7 +137,7 @@ struct BootstrapPage: Codable {
 struct SyncStatus: Codable {
     let currentSeq: Int64
     let oldestRetainedSeq: Int64
-    let snapshotTTLSeconds: Int?
+    let snapshotTtlSeconds: Int?
 }
 
 struct Job: Codable, Identifiable {

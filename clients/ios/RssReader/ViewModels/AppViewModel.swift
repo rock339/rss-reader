@@ -146,6 +146,7 @@ final class AppViewModel: ObservableObject {
         searchTask?.cancel()
         searchTask = Task {
             try? await Task.sleep(nanoseconds: 300_000_000)
+            guard !Task.isCancelled else { return }
             let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
             if trimmed.count >= 3 {
                 do {
