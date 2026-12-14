@@ -85,8 +85,9 @@ class OutboxTest {
         }
 
         assertEquals(1, result.dropped.size)
-        assertEquals("m2", result.queue.single().id)
-        assertEquals(1, result.acked.size)
+        assertEquals("m1", result.dropped.single().id)
+        assertTrue(result.queue.isEmpty())
+        assertEquals("m2", result.acked.single().id)
     }
 
     @Test

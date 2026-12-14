@@ -53,7 +53,7 @@ func loginToken(t *testing.T, ts *httptest.Server, email, password string) strin
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer res.Body.Close()
+	defer func() { _ = res.Body.Close() }()
 	if res.StatusCode != http.StatusCreated {
 		data, _ := io.ReadAll(res.Body)
 		t.Fatalf("token: %d %s", res.StatusCode, data)
@@ -111,7 +111,7 @@ func TestAuthFailures(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		defer res.Body.Close()
+		defer func() { _ = res.Body.Close() }()
 		if res.StatusCode != http.StatusUnauthorized {
 			t.Fatalf("status = %d, want 401", res.StatusCode)
 		}
@@ -130,7 +130,7 @@ func TestAuthFailures(t *testing.T) {
 		if err := json.NewDecoder(res.Body).Decode(&issued); err != nil {
 			t.Fatal(err)
 		}
-		res.Body.Close()
+		_ = res.Body.Close()
 		if issued.Token == "" || issued.TokenID == "" {
 			t.Fatalf("token response incomplete: %+v", issued)
 		}
@@ -176,7 +176,7 @@ func TestAuthFailures(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		res.Body.Close()
+		_ = res.Body.Close()
 		if res.StatusCode != http.StatusOK {
 			t.Fatalf("login: %d", res.StatusCode)
 		}
@@ -188,7 +188,7 @@ func TestAuthFailures(t *testing.T) {
 			t.Fatal(err)
 		}
 		data, _ := io.ReadAll(blocked.Body)
-		blocked.Body.Close()
+		_ = blocked.Body.Close()
 		if blocked.StatusCode != http.StatusForbidden {
 			t.Fatalf("status = %d, want 403 (%s)", blocked.StatusCode, data)
 		}
@@ -234,7 +234,7 @@ func TestAPIRateLimit429(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	res.Body.Close()
+	_ = res.Body.Close()
 	if res.StatusCode == http.StatusTooManyRequests {
 		t.Fatal("first login should not be limited")
 	}
@@ -243,7 +243,7 @@ func TestAPIRateLimit429(t *testing.T) {
 		t.Fatal(err)
 	}
 	data, _ = io.ReadAll(res.Body)
-	res.Body.Close()
+	_ = res.Body.Close()
 	if res.StatusCode != http.StatusTooManyRequests {
 		t.Fatalf("second login status = %d, want 429 (%s)", res.StatusCode, data)
 	}

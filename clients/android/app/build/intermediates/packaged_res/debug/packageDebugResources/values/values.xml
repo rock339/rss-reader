@@ -1,9 +1,0 @@
-<?xml version="1.0" encoding="utf-8"?>
-<resources>
-    <string name="app_name">RSS Reader</string>
-    <style name="Theme.RssReader" parent="android:Theme.Material.NoActionBar">
-        <item name="android:statusBarColor">#101215</item>
-        <item name="android:navigationBarColor">#101215</item>
-        <item name="android:windowBackground">#101215</item>
-    </style>
-</resources>

@@ -2,7 +2,7 @@
 
 自托管、离线优先的 RSS 阅读器，功能范围参考 FreshRSS：订阅管理、抓取调度、去重、增量同步、离线缓存、全文抓取与图片代理、WebSub、全文搜索、多用户隔离。
 
-服务端为 Go 单二进制 + SQLite，Web 端为 Vue3 + 手写 CSS（不使用第三方 UI 组件库），对外统一 `/api/v1` HTTP 契约。当前版本 **v0.1.0**，处于单用户纵切可运行、移动端未落地的阶段。
+服务端为 Go 单二进制 + SQLite，Web 端为 Vue3 + 手写 CSS（不使用第三方 UI 组件库），Android 为 Kotlin + Jetpack Compose，iOS 为 SwiftUI + URLSession + Keychain，三端共用 `/api/v1` HTTP 契约。当前版本 **v0.1.0**，处于单用户纵切可运行、三端客户端落地阶段（移动端源码完整，构建/测试执行情况见下）。
 
 - 版本与变更：[VERSION](VERSION)、[CHANGELOG.md](CHANGELOG.md)、[v0.1.0 Release Notes](docs/RELEASE-NOTES-v0.1.0.md)
 - 文档索引：[docs/README.md](docs/README.md)
@@ -50,6 +50,13 @@
 
 - 登录、订阅与文件夹、文章列表/正文、已读/收藏、全文按钮、服务端搜索、实时与待验证徽标。
 - 手写 CSS，统一 `--ds-*` 设计变量；无玻璃拟态、装饰性渐变、3D 效果。
+
+**Android / iOS 原生客户端**
+
+- 共用 `/api/v1`：设备令牌登录、订阅列表、文章列表/详情、已读/收藏、服务端搜索、全文抓取。
+- 离线优先：本地正文与元数据缓存、图片落盘、断网可读；bootstrap 分页 + 增量游标与墓碑；`mutation_id` 幂等 outbox，401 停止且不清缓存。
+- Android：Kotlin + Compose + Room + OkHttp；iOS：SwiftUI + URLSession + Keychain。
+- 两端 UI 均映射 `--ds-*` 设计变量，无玻璃拟态、装饰性渐变、3D 效果与组件内硬编码色值。
 
 **兼容层**
 
@@ -106,6 +113,10 @@ web/                  # Vue3 + Vite + 手写 CSS（无第三方 UI 库）
 deploy/               # systemd unit、env 示例、部署说明
 scripts/              # test / perf / bench / backup / restore
 docs/                 # 阶段计划、性能、Bug、迁移、交付与 Release Notes
+clients/
+├── android/          # Kotlin + Compose + Room + OkHttp（含 JVM 单测与 Compose UI 测试）
+├── ios/              # SwiftUI + URLSession + Keychain（Xcode 工程 + XCTest）
+└── README.md         # 三端契约、构建步骤与实测结果
 ```
 
 ## 快速开始
@@ -174,12 +185,34 @@ RSS_ADMIN_PASSWORD='change-me' ./bin/rssd
 ### 测试
 
 ```sh
-./scripts/test.sh   # Web outbox 测试 + go test -short + go vet + golangci-lint
+./scripts/test.sh   # Web 测试 + go test -short + go vet + golangci-lint
 ./scripts/perf.sh   # 性能验收门槛（RUN_PERF=1）
 ./scripts/bench.sh  # 解析/入库/列表基准
+
+cd web && npm test                 # outbox（node --test）+ 组件测试（Vitest + Testing Library）
+cd clients/android && ./gradlew testDebugUnitTest assembleDebug
+cd clients/ios && xcodebuild -project RssReader.xcodeproj -scheme RssReader test   # 需要 macOS
 ```
 
 当前 lint 与测试的实际结果见「[AI 协作开发](#ai-协作开发)」。
+
+## 三端客户端
+
+三个客户端共用同一套 `/api/v1`，差异只在 UI 技术与本地存储：
+
+| | Web | Android | iOS |
+|---|---|---|---|
+| 技术 | Vue3 + Vite + 手写 CSS | Kotlin 2.0 + Compose (M3) + Room + OkHttp | SwiftUI + URLSession + Keychain |
+| 登录 | 会话 cookie（SameSite=Strict） | 设备令牌（EncryptedSharedPreferences） | 设备令牌（Keychain） |
+| 离线正文 | localStorage 缓存 | Room `bodies` | `bodies/<id>.json` |
+| 离线图片 | 浏览器缓存 + `/assets/{id}` | `filesDir/images/<sha256>` | `images/<sha256>.img`，渲染时内联 data URI |
+| 写操作 | outbox（localStorage） | Room `pending_ops` | `outbox.json` |
+| 增量同步 | — | bootstrap + `sync/changes` | bootstrap + `sync/changes` |
+| 目录 | `web/` | `clients/android/` | `clients/ios/` |
+
+- 契约、离线与冲突策略、构建步骤、逐项测试结果：[clients/README.md](clients/README.md)
+- 仓库没有 `spec/openapi.yaml`；客户端按 `internal/server` 路由与 `internal/store` 响应结构实现，字段映射表见 `clients/README.md`。
+- Android 已在本环境完成 `assembleDebug` 与 JVM 单测；Compose UI 测试已编译，因无 KVM 未在模拟器执行。iOS 工程与 XCTest 完整，但本环境无 Xcode，**未编译**，仅通过 `swiftc -parse` 语法检查。
 
 ## API 概览
 
@@ -339,8 +372,8 @@ GNU General Public License v3.0，全文见 [LICENSE](LICENSE)。
 **AI Agent 完成的部分**
 
 - 服务端全部实现：抓取/解析/清洗、SQLite schema 与查询、同步协议、长轮询、图片代理、全文抽取、WebSub、FTS5、限流与审计、GReader 最小子集。
-- 测试：Go 单测覆盖 store/feed/server/migrate；Web outbox 的 Node 测试；性能门槛测试（`RUN_PERF=1`）。
-- Web 端 Vue3 界面与手写 CSS（`--ds-*` 变量体系）。
+- 测试：Go 单测覆盖 store/feed/server/migrate；Web outbox 的 Node 测试与 Vitest 组件测试；Android JVM 单测与 Compose UI 测试；iOS XCTest；性能门槛测试（`RUN_PERF=1`）。
+- Web 端 Vue3 界面与手写 CSS（`--ds-*` 变量体系）；Android Compose 与 iOS SwiftUI 客户端（共用同一 HTTP 契约，映射同一套 `--ds-*` tokens）。
 - 部署与运维脚本、阶段文档、性能优化记录（含前后对比数据）。
 - 文档整理：README、CHANGELOG、VERSION、docs 索引与本 Release Notes。
 
@@ -348,10 +381,14 @@ GNU General Public License v3.0，全文见 [LICENSE](LICENSE)。
 
 | 项 | 命令 | 结果 |
 |---|---|---|
-| Go 单测 | `go test ./...` | 通过（feed / store / server / migrate；cmd 无测试文件） |
+| Go 单测 | `go test ./...` | 通过（feed / store / server / migrate；含新增 API 契约测试 4 个函数 13 个用例） |
 | 静态检查 | `go vet ./...` | 无输出 |
-| Web 测试 | `node --test outbox.test.mjs` | 8/8 通过 |
+| Web 测试 | `cd web && npm test` | outbox 8/8 + Vitest 组件 6/6 通过 |
 | Web 构建 | `npm run build` | 成功（产物到 `internal/server/dist`） |
+| Android 构建 | `./gradlew assembleDebug` | 成功（`app-debug.apk`，18 MB） |
+| Android 单测 | `./gradlew testDebugUnitTest` | 17/17 通过 |
+| Android UI 测试 | `./gradlew assembleDebugAndroidTest` | 编译通过；**未执行**（无 `/dev/kvm`，无模拟器） |
+| iOS | `swiftc -parse` 全部源文件 | 21/21 语法通过；**未编译**（无 Xcode/macOS） |
 | golangci-lint | `golangci-lint run`（v2.16.0，默认规则集） | **35 issues**：errcheck 32、staticcheck 3（未修复，见下） |
 | race 检测 | `CGO_ENABLED=1 go test -race ./...` | **未执行**：环境无 gcc/CGO |
 | 性能门槛 | `RUN_PERF=1` 三项 | 通过（数字见上节） |
@@ -364,7 +401,7 @@ golangci-lint 的 35 个问题集中在未检查的 `Close()` 返回值（`rows.
 2. **systemd 实际启动**：无 systemd 主机，仅 `systemd-analyze verify` 语法通过。
 3. **真实 FreshRSS 迁移**：只有 Fake SQLite fixture + mock feed 的测试；不同 FreshRSS 版本的表结构、GUID 策略、编码差异未实测。
 4. **真实 WebSub hub 互通**：用 mock hub 验证协议，未对接公网 hub（Google/Feedly 等），lease 与重订阅的真实行为待验证。
-5. **iOS / Android**：两端仅完成环境评估（[IOS-ENV.md](docs/IOS-ENV.md)、[ANDROID-ENV.md](docs/ANDROID-ENV.md)），**无原生代码**，共用 API 的设计意图尚未被第二客户端验证。
+5. **iOS / Android**：Android 已 `assembleDebug` + JVM 单测通过，Compose UI 测试仅编译（无 KVM）；iOS 工程/XCTest 完整但**未编译**（无 Xcode），仅 `swiftc -parse` 通过，类型与真机行为待验证。
 6. **并发与竞态**：`-race` 未跑；限流为单进程内存桶，多实例部署需前置网关或外部存储。
 7. **GReader 兼容**：仅最小子集，未用真实第三方客户端做互通回归。
 8. **许可证**：仓库内已有 GPL-3.0 文本，但发布方式（是否开源、是否保留 GPL）需项目所有者确认。

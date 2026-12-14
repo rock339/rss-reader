@@ -1,6 +1,8 @@
 # iOS 原生环境评估（Phase 3）
 
-> 结论：当前沙箱是 Linux，没有 Xcode、Swift、xcrun、CocoaPods，无法构建或运行 iOS。Phase 3 只完成环境与共享 API 边界评估，不创建 iOS 工程、不写代码。
+> **2026-12-15 更新**：后续已安装 Swift 6.0.3 Linux 工具链，并用 `swiftc -parse` 对 `clients/ios/` 下 21 个 Swift 文件做语法检查（全部通过）。iOS 工程（Xcode 16 格式）、SwiftUI 视图、网络层与 XCTest 均已落地，但本机仍无 Xcode/macOS，**未编译、未运行**；`-parse` 不做类型检查。最新结果见 [../clients/README.md](../clients/README.md)。
+
+> 原始结论：当前沙箱是 Linux，没有 Xcode、Swift、xcrun、CocoaPods，无法构建或运行 iOS。Phase 3 只完成环境与共享 API 边界评估，不创建 iOS 工程、不写代码。
 
 ## 1. 本机实测
 

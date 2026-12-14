@@ -15,3 +15,20 @@ freshrss_src/
 *.tar.gz
 *.sha256
 coverage.out
+
+# Android (Gradle wrapper jar is committed on purpose)
+!clients/android/gradle/wrapper/gradle-wrapper.jar
+clients/android/.gradle/
+clients/android/build/
+clients/android/app/build/
+clients/android/local.properties
+clients/android/.kotlin/
+clients/android/captures/
+
+# iOS / Xcode
+clients/ios/build/
+clients/ios/DerivedData/
+clients/ios/*.xcworkspace/xcuserdata/
+clients/ios/*.xcodeproj/xcuserdata/
+clients/ios/*.xcodeproj/project.xcworkspace/xcuserdata/
+*.xcuserstate

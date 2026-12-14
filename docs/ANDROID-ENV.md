@@ -1,6 +1,8 @@
 # Android 原生环境评估（Phase 2）
 
-> 结论：当前沙箱**无法构建 Android**，缺少 JDK、Android SDK、Gradle、Kotlin 与 adb。Phase 2 只完成环境与共享边界评估，不创建 Android 工程、不下载 SDK、不开始实现。
+> **2026-12-15 更新**：本文件记录的是 Phase 2 当时的环境结论。后续已在同一沙箱安装 JDK 17（Temurin）、Gradle 8.9 与 Android SDK 35，Android 工程已落在 `clients/android/`，`assembleDebug` 与 JVM 单测实际通过；Compose UI 测试已编译但无 KVM 无法启动模拟器。最新结果见 [../clients/README.md](../clients/README.md)。
+
+> 原始结论：当前沙箱**无法构建 Android**，缺少 JDK、Android SDK、Gradle、Kotlin 与 adb。Phase 2 只完成环境与共享边界评估，不创建 Android 工程、不下载 SDK、不开始实现。
 
 ## 1. 本机实测
 

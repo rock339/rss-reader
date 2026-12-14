@@ -2,7 +2,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-echo "== Web outbox tests =="
+echo "== Web tests (outbox + Vitest components) =="
 (cd web && npm test)
 
 echo "== Go tests (fast) =="

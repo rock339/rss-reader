@@ -55,7 +55,7 @@ class SyncEngineTest {
 
     @Test
     fun `parseTimestamp accepts RFC3339 and rejects garbage`() {
-        assertEquals(1_766_512_800_000, SyncEngine.parseTimestamp("2026-12-14T10:00:00Z"))
+        assertEquals(1_797_242_400_000, SyncEngine.parseTimestamp("2026-12-14T10:00:00Z"))
         assertEquals(0, SyncEngine.parseTimestamp("not-a-time"))
         assertEquals(0, SyncEngine.parseTimestamp(null))
     }
