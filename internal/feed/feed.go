@@ -144,12 +144,17 @@ func (f *Fetcher) Fetch(ctx context.Context, src Source) (Result, error) {
 	}
 	res.ETag = resp.Header.Get("ETag")
 	res.LastModified = resp.Header.Get("Last-Modified")
-	hub, self := DiscoverLinks(body, resp.Header.Get("Link"))
-	if res.HubURL == "" {
-		res.HubURL = hub
-	}
-	if res.SelfURL == "" {
-		res.SelfURL = self
+	// Parse already scanned the body for <link rel="hub|self">. Only fall back
+	// to the HTTP Link header when the body did not declare one, so a fetch does
+	// not decode the same XML document twice.
+	if res.HubURL == "" || res.SelfURL == "" {
+		hub, self := linkHeaderLinks(resp.Header.Get("Link"))
+		if res.HubURL == "" {
+			res.HubURL = hub
+		}
+		if res.SelfURL == "" {
+			res.SelfURL = self
+		}
 	}
 	return res, nil
 }
@@ -182,6 +187,22 @@ func Parse(body []byte, policy string) (Result, error) {
 // DiscoverLinks reads WebSub hub/self links from an XML body and the HTTP Link
 // header. Body links win; the header is used as a fallback.
 func DiscoverLinks(body []byte, httpLink string) (hub, self string) {
+	hub, self = bodyLinks(body)
+	if hub != "" && self != "" {
+		return hub, self
+	}
+	headerHub, headerSelf := linkHeaderLinks(httpLink)
+	if hub == "" {
+		hub = headerHub
+	}
+	if self == "" {
+		self = headerSelf
+	}
+	return hub, self
+}
+
+// bodyLinks scans the feed document for <link rel="hub"> / <link rel="self">.
+func bodyLinks(body []byte) (hub, self string) {
 	dec := xml.NewDecoder(bytes.NewReader(body))
 	for {
 		tok, err := dec.Token()
@@ -215,21 +236,28 @@ func DiscoverLinks(body []byte, httpLink string) (hub, self string) {
 			}
 		}
 	}
-	if hub == "" || self == "" {
-		for _, part := range strings.Split(httpLink, ",") {
-			lower := strings.ToLower(part)
-			start := strings.Index(part, "<")
-			end := strings.Index(part, ">")
-			if start < 0 || end <= start {
-				continue
-			}
-			href := strings.TrimSpace(part[start+1 : end])
-			if hub == "" && strings.Contains(lower, `rel="hub"`) {
-				hub = href
-			}
-			if self == "" && strings.Contains(lower, `rel="self"`) {
-				self = href
-			}
+	return hub, self
+}
+
+// linkHeaderLinks parses RFC 8288 Link headers such as
+// `<https://hub.example/>; rel="hub"` without touching the body.
+func linkHeaderLinks(httpLink string) (hub, self string) {
+	if httpLink == "" {
+		return "", ""
+	}
+	for _, part := range strings.Split(httpLink, ",") {
+		lower := strings.ToLower(part)
+		start := strings.Index(part, "<")
+		end := strings.Index(part, ">")
+		if start < 0 || end <= start {
+			continue
+		}
+		href := strings.TrimSpace(part[start+1 : end])
+		if hub == "" && strings.Contains(lower, `rel="hub"`) {
+			hub = href
+		}
+		if self == "" && strings.Contains(lower, `rel="self"`) {
+			self = href
 		}
 	}
 	return hub, self
@@ -321,7 +349,11 @@ var sanitizer = func() *bluemonday.Policy {
 	p := bluemonday.UGCPolicy()
 	p.AllowImages()
 	p.AllowAttrs("src", "alt", "title", "width", "height").OnElements("img")
-	p.AllowURLSchemes("http", "https", "data")
+	// Only network schemes. `data:` is deliberately absent: a data:text/html
+	// (or data:image/svg+xml) link survives every other filter and executes in
+	// the iOS WKWebView that renders article HTML. Images are already rewritten
+	// to the authenticated /api/v1/assets/{id} proxy before they reach a client.
+	p.AllowURLSchemes("http", "https")
 	return p
 }()
 
@@ -387,9 +419,18 @@ func buildItems(feed *gofeed.Feed, policy string, now time.Time) ([]Item, string
 			content = it.Description
 		}
 		content = SanitizeHTML(content)
-		summary := plainText(it.Description)
+		// plainText runs a full HTML parse, so derive both the body text and the
+		// summary from a single pass when the description *is* the content (the
+		// common case for feeds without <content:encoded>).
+		contentText := plainText(content)
+		summary := ""
+		if strings.TrimSpace(it.Description) == content {
+			summary = contentText
+		} else {
+			summary = plainText(it.Description)
+		}
 		if summary == "" {
-			summary = plainText(content)
+			summary = contentText
 		}
 		author := ""
 		if it.Author != nil {
@@ -406,7 +447,7 @@ func buildItems(feed *gofeed.Feed, policy string, now time.Time) ([]Item, string
 			PublishedAt: pub,
 			FetchedAt:   now,
 			ContentHTML: content,
-			ContentText: plainText(content),
+			ContentText: contentText,
 			Summary:     summary,
 			ContentHash: contentHash(it.Title, author, it.Link, content, summary),
 		})

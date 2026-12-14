@@ -37,7 +37,6 @@ type Config struct {
 	RateLimitBurst          int
 	LoginRateLimitPerMinute int
 	LoginRateLimitBurst     int
-	AllowedOrigins          []string
 	Mailer                  Mailer
 }
 

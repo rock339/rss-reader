@@ -173,7 +173,7 @@ func (s *Store) upsertArticleTx(tx *sql.Tx, sourceID string, in ArticleInput) (U
 		if _, err := tx.Exec(`INSERT INTO articles(id,source_id,guid,guid_hash,guid_policy,canonical_url,title,author,published_at,fetched_at,content_hash,content_version,created_at,updated_at)
 			VALUES(?,?,?,?,?,?,?,?,?,?,?,1,?,?)`,
 			id, sourceID, in.GUID, guidHash, in.GUIDPolicy, in.URL, in.Title, in.Author,
-			unix(in.PublishedAt), unix(in.FetchedAt), in.ContentHash, now, now); err != nil {
+			unixOrZero(in.PublishedAt), unix(in.FetchedAt), in.ContentHash, now, now); err != nil {
 			return UpsertResult{}, err
 		}
 	} else if deleted.Valid {
@@ -181,14 +181,14 @@ func (s *Store) upsertArticleTx(tx *sql.Tx, sourceID string, in ArticleInput) (U
 		version = 1
 		if _, err := tx.Exec(`UPDATE articles SET deleted_at=NULL,guid_policy=?,canonical_url=?,title=?,author=?,published_at=?,fetched_at=?,content_hash=?,content_version=1,updated_at=?
 			WHERE id=?`,
-			in.GUIDPolicy, in.URL, in.Title, in.Author, unix(in.PublishedAt), unix(in.FetchedAt), in.ContentHash, now, id); err != nil {
+			in.GUIDPolicy, in.URL, in.Title, in.Author, unixOrZero(in.PublishedAt), unix(in.FetchedAt), in.ContentHash, now, id); err != nil {
 			return UpsertResult{}, err
 		}
 	} else if contentChanged {
 		version = oldVersion + 1
 		if _, err := tx.Exec(`UPDATE articles SET guid_policy=?,canonical_url=?,title=?,author=?,published_at=?,fetched_at=?,content_hash=?,content_version=?,updated_at=?
 			WHERE id=?`,
-			in.GUIDPolicy, in.URL, in.Title, in.Author, unix(in.PublishedAt), unix(in.FetchedAt), in.ContentHash, version, now, id); err != nil {
+			in.GUIDPolicy, in.URL, in.Title, in.Author, unixOrZero(in.PublishedAt), unix(in.FetchedAt), in.ContentHash, version, now, id); err != nil {
 			return UpsertResult{}, err
 		}
 	} else {
@@ -260,8 +260,13 @@ func (s *Store) rewriteImages(tx *sql.Tx, articleID, htmlText, baseURL string, i
 		return "", err
 	}
 	var out bytes.Buffer
+	// position numbers every <img> in document order. It must be unique per
+	// (article, asset, role): the same URL may legitimately appear twice in one
+	// body, and a constant position made the whole ingest batch fail on the
+	// article_media unique constraint.
+	position := 0
 	for n := body.FirstChild; n != nil; n = n.NextSibling {
-		if err := walkRewrite(tx, s, n, articleID, base, now); err != nil {
+		if err := walkRewrite(tx, s, n, articleID, base, now, &position); err != nil {
 			return "", err
 		}
 		if err := html.Render(&out, n); err != nil {
@@ -284,7 +289,7 @@ func findBody(n *html.Node) *html.Node {
 	return nil
 }
 
-func walkRewrite(tx *sql.Tx, s *Store, n *html.Node, articleID string, base *url.URL, now int64) error {
+func walkRewrite(tx *sql.Tx, s *Store, n *html.Node, articleID string, base *url.URL, now int64, position *int) error {
 	if n.Type == html.ElementNode && n.Data == "img" {
 		var src string
 		for _, a := range n.Attr {
@@ -301,9 +306,12 @@ func walkRewrite(tx *sql.Tx, s *Store, n *html.Node, articleID string, base *url
 						return err
 					}
 					if _, err := tx.Exec(`INSERT INTO article_media(id,article_id,asset_id,original_url,role,position,status,created_at)
-						VALUES(?,?,?,?, 'inline',0,'pending',?)`, uuid.Must(uuid.NewV7()).String(), articleID, assetID, abs.String(), now); err != nil {
+						VALUES(?,?,?,?, 'inline',?,'pending',?)
+						ON CONFLICT(article_id,asset_id,role,position) DO NOTHING`,
+						uuid.Must(uuid.NewV7()).String(), articleID, assetID, abs.String(), *position, now); err != nil {
 						return err
 					}
+					*position = *position + 1
 					setAttr(n, "src", "/api/v1/assets/"+assetID)
 					removeAttr(n, "srcset")
 				}
@@ -311,7 +319,7 @@ func walkRewrite(tx *sql.Tx, s *Store, n *html.Node, articleID string, base *url
 		}
 	}
 	for c := n.FirstChild; c != nil; c = c.NextSibling {
-		if err := walkRewrite(tx, s, c, articleID, base, now); err != nil {
+		if err := walkRewrite(tx, s, c, articleID, base, now, position); err != nil {
 			return err
 		}
 	}
@@ -395,12 +403,10 @@ func (s *Store) ListArticles(f ArticleFilter) (ArticlePage, error) {
 		where = append(where, "st.is_starred=1")
 	}
 	if len(f.IDs) > 0 {
-		placeholders := make([]string, len(f.IDs))
-		for i, id := range f.IDs {
-			placeholders[i] = "?"
+		for _, id := range f.IDs {
 			args = append(args, id)
 		}
-		where = append(where, "a.id IN ("+strings.Join(placeholders, ",")+")")
+		where = append(where, "a.id IN ("+placeholders(len(f.IDs))+")")
 	}
 	if f.Query != "" {
 		query := strings.TrimSpace(f.Query)
@@ -596,6 +602,60 @@ func (s *Store) GetArticleState(userID, articleID string) (ArticleState, error) 
 	return st, nil
 }
 
+// StateInput is one mutation of a batch state request.
+type StateInput struct {
+	ArticleID string
+	IsRead    *bool
+	IsStarred *bool
+}
+
+// StateOutcome is the result of applying one StateInput.
+type StateOutcome struct {
+	State ArticleState
+	Err   error
+}
+
+// SetArticleStates applies many read/star mutations in a single transaction.
+// A rejected item (unknown or invisible article) is reported in its own outcome
+// and does not roll back the rest of the batch; only a storage failure aborts
+// the whole call.
+func (s *Store) SetArticleStates(userID string, items []StateInput) ([]StateOutcome, int64, error) {
+	now := unix(s.now())
+	tx, err := s.db.Begin()
+	if err != nil {
+		return nil, 0, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	out := make([]StateOutcome, 0, len(items))
+	var maxSeq int64
+	for _, item := range items {
+		if item.ArticleID == "" || (item.IsRead == nil && item.IsStarred == nil) {
+			out = append(out, StateOutcome{Err: fmt.Errorf("%w: article_id and at least one state field are required", ErrInvalid)})
+			continue
+		}
+		visible, err := s.articleVisibleTx(tx, userID, item.ArticleID)
+		if err != nil {
+			return nil, 0, err
+		}
+		if !visible {
+			out = append(out, StateOutcome{Err: ErrNotFound})
+			continue
+		}
+		st, seq, err := s.setArticleStateTx(tx, userID, item.ArticleID, item.IsRead, item.IsStarred, now)
+		if err != nil {
+			return nil, 0, err
+		}
+		if seq > maxSeq {
+			maxSeq = seq
+		}
+		out = append(out, StateOutcome{State: st})
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, 0, err
+	}
+	return out, maxSeq, nil
+}
+
 func (s *Store) SetArticleState(userID, articleID string, isRead, isStarred *bool) (ArticleState, int64, error) {
 	now := unix(s.now())
 	tx, err := s.db.Begin()
@@ -603,21 +663,53 @@ func (s *Store) SetArticleState(userID, articleID string, isRead, isStarred *boo
 		return ArticleState{}, 0, err
 	}
 	defer func() { _ = tx.Rollback() }()
-	var visible int
-	if err := tx.QueryRow(`SELECT COUNT(*) FROM articles a
-		LEFT JOIN subscriptions s ON s.source_id=a.source_id AND s.user_id=? AND s.deleted_at IS NULL
-		LEFT JOIN user_article_states st ON st.user_id=? AND st.article_id=a.id
-		WHERE a.id=? AND a.deleted_at IS NULL AND (s.id IS NOT NULL OR st.is_starred=1)`, userID, userID, articleID).Scan(&visible); err != nil {
-		return ArticleState{}, 0, err
-	}
-	if visible == 0 {
-		return ArticleState{}, 0, ErrNotFound
-	}
-	cur, err := s.GetArticleState(userID, articleID)
+	visible, err := s.articleVisibleTx(tx, userID, articleID)
 	if err != nil {
 		return ArticleState{}, 0, err
 	}
-	read, starred := cur.IsRead, cur.IsStarred
+	if !visible {
+		return ArticleState{}, 0, ErrNotFound
+	}
+	st, seq, err := s.setArticleStateTx(tx, userID, articleID, isRead, isStarred, now)
+	if err != nil {
+		return ArticleState{}, 0, err
+	}
+	if err := tx.Commit(); err != nil {
+		return ArticleState{}, 0, err
+	}
+	return st, seq, nil
+}
+
+// articleVisibleTx reports whether the article is reachable by the user, i.e.
+// it belongs to one of their subscriptions or they starred it.
+func (s *Store) articleVisibleTx(tx *sql.Tx, userID, articleID string) (bool, error) {
+	var visible int
+	err := tx.QueryRow(`SELECT COUNT(*) FROM articles a
+		LEFT JOIN subscriptions s ON s.source_id=a.source_id AND s.user_id=? AND s.deleted_at IS NULL
+		LEFT JOIN user_article_states st ON st.user_id=? AND st.article_id=a.id
+		WHERE a.id=? AND a.deleted_at IS NULL AND (s.id IS NOT NULL OR st.is_starred=1)`, userID, userID, articleID).Scan(&visible)
+	if err != nil {
+		return false, err
+	}
+	return visible > 0, nil
+}
+
+// setArticleStateTx upserts one state row inside an existing transaction. The
+// state version stays at 1 for the first write and increments on every later
+// one, so clients can detect history without an extra round trip.
+func (s *Store) setArticleStateTx(tx *sql.Tx, userID, articleID string, isRead, isStarred *bool, now int64) (ArticleState, int64, error) {
+	var storedRead, storedStarred, version int
+	err := tx.QueryRow(`SELECT is_read,is_starred,version FROM user_article_states WHERE user_id=? AND article_id=?`,
+		userID, articleID).Scan(&storedRead, &storedStarred, &version)
+	exists := true
+	if errors.Is(err, sql.ErrNoRows) {
+		exists = false
+		version = 1
+		storedRead, storedStarred = 0, 0
+	} else if err != nil {
+		return ArticleState{}, 0, err
+	}
+	read, starred := storedRead != 0, storedStarred != 0
 	if isRead != nil {
 		read = *isRead
 	}
@@ -628,27 +720,21 @@ func (s *Store) SetArticleState(userID, articleID string, isRead, isStarred *boo
 	if read {
 		readAt = now
 	}
-	version := cur.Version
-	if !cur.UpdatedAt.IsZero() {
+	if exists {
 		version++
-	}
-	var seq int64
-	if cur.UpdatedAt.IsZero() {
-		if _, err := tx.Exec(`INSERT INTO user_article_states(user_id,article_id,is_read,is_starred,read_at,version,updated_at)
-			VALUES(?,?,?,?,?,?,?)`, userID, articleID, boolInt(read), boolInt(starred), readAt, version, now); err != nil {
-			return ArticleState{}, 0, err
-		}
-	} else {
 		if _, err := tx.Exec(`UPDATE user_article_states SET is_read=?,is_starred=?,read_at=?,version=?,updated_at=?
 			WHERE user_id=? AND article_id=?`, boolInt(read), boolInt(starred), readAt, version, now, userID, articleID); err != nil {
 			return ArticleState{}, 0, err
 		}
+	} else if _, err := tx.Exec(`INSERT INTO user_article_states(user_id,article_id,is_read,is_starred,read_at,version,updated_at)
+		VALUES(?,?,?,?,?,?,?)`, userID, articleID, boolInt(read), boolInt(starred), readAt, version, now); err != nil {
+		return ArticleState{}, 0, err
 	}
 	if err := s.emitWithPayload(tx, userID, "article_state", articleID, "upsert", now, nil); err != nil {
 		return ArticleState{}, 0, err
 	}
-	seq, _ = s.lastSeq(tx, userID)
-	if err := tx.Commit(); err != nil {
+	seq, err := s.lastSeq(tx, userID)
+	if err != nil {
 		return ArticleState{}, 0, err
 	}
 	return ArticleState{ArticleID: articleID, IsRead: read, IsStarred: starred, Version: version, Seq: seq, UpdatedAt: fromUnix(now)}, seq, nil

@@ -81,32 +81,28 @@ func (s *Store) migrate() error {
 		if err := s.db.QueryRow(`SELECT COALESCE(MAX(version),0) FROM schema_migrations`).Scan(&version); err != nil {
 			return fmt.Errorf("read schema version: %w", err)
 		}
-		if version < 2 {
-			if err := s.migrateV2(); err != nil {
+		// Steps run in order and each one records its own version, so an older
+		// database is upgraded through every intermediate step (v5 must reach
+		// v7 instead of stopping at v6).
+		steps := []struct {
+			version int
+			run     func() error
+		}{
+			{2, s.migrateV2},
+			{3, s.migrateV3},
+			{4, s.migrateV4},
+			{5, s.migrateV5},
+			{6, s.migrateV6},
+			{7, s.migrateV7},
+		}
+		for _, step := range steps {
+			if version >= step.version {
+				continue
+			}
+			if err := step.run(); err != nil {
 				return err
 			}
-			version = 2
-		}
-		if version < 3 {
-			if err := s.migrateV3(); err != nil {
-				return err
-			}
-			version = 3
-		}
-		if version < 4 {
-			if err := s.migrateV4(); err != nil {
-				return err
-			}
-			version = 4
-		}
-		if version < 5 {
-			if err := s.migrateV5(); err != nil {
-				return err
-			}
-			version = 5
-		}
-		if version < 6 {
-			return s.migrateV6()
+			version = step.version
 		}
 		return nil
 	}
@@ -210,6 +206,32 @@ func (s *Store) migrateV6() error {
 		return err
 	}
 	if _, err := tx.Exec(`INSERT INTO schema_migrations(version,applied_at) VALUES(6,?)`, unix(s.now())); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// migrateV7 repairs the zero-published-date sentinel and adds the source-
+// agnostic sort index used by the global article list.
+//
+// Before this version a missing feed date was stored as the zero time.Time in
+// Unix seconds (-62135596800), so the COALESCE(NULLIF(published_at,0),...) sort
+// expression never fell back to fetched_at. Rows are normalised to 0 so the
+// existing NULLIF sentinel works again.
+func (s *Store) migrateV7() error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.Exec(`UPDATE articles SET published_at=0 WHERE published_at<0`); err != nil {
+		return fmt.Errorf("normalise published_at: %w", err)
+	}
+	if _, err := tx.Exec(`CREATE INDEX IF NOT EXISTS articles_global_sort_idx
+		ON articles((COALESCE(NULLIF(published_at,0),fetched_at)) DESC, id DESC)`); err != nil {
+		return fmt.Errorf("create articles_global_sort_idx: %w", err)
+	}
+	if _, err := tx.Exec(`INSERT INTO schema_migrations(version,applied_at) VALUES(7,?)`, unix(s.now())); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -358,6 +380,27 @@ func sha256Hex(s string) string {
 }
 
 func unix(t time.Time) int64 { return t.UTC().Unix() }
+
+// placeholders returns "?,?,?" for an IN (...) clause holding n values.
+func placeholders(n int) string {
+	if n <= 0 {
+		return ""
+	}
+	return strings.Repeat("?,", n-1) + "?"
+}
+
+// unixOrZero maps an unknown timestamp to the 0 sentinel. A zero time.Time in
+// Unix seconds is -62135596800, which would never match NULLIF(col,0), so any
+// caller that stores an optional timestamp must use this helper.
+func unixOrZero(t time.Time) int64 {
+	if t.IsZero() {
+		return 0
+	}
+	if v := t.UTC().Unix(); v > 0 {
+		return v
+	}
+	return 0
+}
 
 // closeRows intentionally ignores Close errors on read-only cursors: rows have
 // already been consumed and a close failure cannot change the outcome.

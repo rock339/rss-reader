@@ -234,6 +234,26 @@ describe('Web 搜索', () => {
   })
 })
 
+describe('Web 时间展示', () => {
+  it('缺少发布日期时回退到抓取时间，不显示 01/01', async () => {
+    // The API serialises an unknown published_at as the zero time.
+    setupFetch({
+      articles: [
+        article('z1', '无日期文章', {
+          published_at: '0001-01-01T00:00:00Z',
+          fetched_at: '2026-12-15T02:30:00Z'
+        })
+      ]
+    })
+    wrapper = await mountApp()
+    await login(wrapper)
+
+    const meta = wrapper.find('.item .item-meta').text()
+    expect(meta).not.toContain('01/01')
+    expect(meta).toContain('12/15')
+  })
+})
+
 describe('Web 离线 outbox', () => {
   it('离线时写入本地队列，恢复网络后按序补传', async () => {
     const state = setupFetch({ failPatch: true })

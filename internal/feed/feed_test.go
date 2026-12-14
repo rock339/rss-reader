@@ -140,3 +140,75 @@ func TestDiscoverWebSubLinks(t *testing.T) {
 		t.Fatalf("header hub=%q self=%q", hub, self)
 	}
 }
+
+// data: links are removed from article HTML: a data:text/html payload survives
+// every other filter and would execute inside the iOS WKWebView. Images are
+// proxied through /api/v1/assets instead, so data: is not needed there either.
+func TestSanitizeDropsDataScheme(t *testing.T) {
+	cases := []struct{ name, in string }{
+		{"data-href", `<a href="data:text/html;base64,PHNjcmlwdD5hbGVydCgxKTwvc2NyaXB0Pg==">x</a>`},
+		{"data-img", `<img src="data:image/png;base64,iVBORw0KGgo=">`},
+		{"data-svg", `<img src="data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=">`},
+		{"javascript", `<a href="javascript:alert(1)">x</a>`},
+		{"onerror", `<img src="https://example.com/a.png" onerror="alert(1)">`},
+		{"srcset", `<img src="https://example.com/a.png" srcset="data:text/html,<script>alert(1)</script> 2x">`},
+	}
+	for _, c := range cases {
+		out := SanitizeHTML(c.in)
+		lower := strings.ToLower(out)
+		if strings.Contains(lower, "data:") {
+			t.Errorf("%s: data: URI survived: %s", c.name, out)
+		}
+		if strings.Contains(lower, "javascript:") || strings.Contains(lower, "onerror") ||
+			strings.Contains(lower, "script") {
+			t.Errorf("%s: active content survived: %s", c.name, out)
+		}
+	}
+
+	out := SanitizeHTML(`<a href="https://example.com/a">a</a><img src="https://example.com/b.png">`)
+	if !strings.Contains(out, "https://example.com/a") || !strings.Contains(out, "https://example.com/b.png") {
+		t.Fatalf("http(s) links and images must be kept: %s", out)
+	}
+}
+
+// Parse already scans the body for WebSub links; Fetch must only fall back to
+// the HTTP Link header for whatever the body did not declare.
+func TestFetchMergesBodyAndHeaderLinks(t *testing.T) {
+	body := `<?xml version="1.0"?><rss version="2.0"><channel>
+	<atom:link xmlns:atom="http://www.w3.org/2005/Atom" rel="hub" href="https://hub.body/"/>
+	<title>T</title><item><title>A</title><guid>1</guid></item></channel></rss>`
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/rss+xml")
+		w.Header().Set("Link", `<https://hub.header/>; rel="hub", <https://example.com/feed.xml>; rel="self"`)
+		_, _ = w.Write([]byte(body))
+	}))
+	defer srv.Close()
+
+	res, err := NewFetcher(true).Fetch(context.Background(), Source{URL: srv.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.HubURL != "https://hub.body/" {
+		t.Fatalf("body hub must win, got %q", res.HubURL)
+	}
+	if res.SelfURL != "https://example.com/feed.xml" {
+		t.Fatalf("header self must fill the gap, got %q", res.SelfURL)
+	}
+}
+
+// buildItems must produce the same summary/text as two independent plainText
+// passes while only parsing the HTML once for description-only feeds.
+func TestBuildItemsSummaryMatchesContentText(t *testing.T) {
+	now := time.Now().UTC()
+	feed := &gofeed.Feed{Items: []*gofeed.Item{
+		{GUID: "a", Link: "https://example.com/a", Title: "A", Description: "<p>hello <b>world</b></p>"},
+		{GUID: "b", Link: "https://example.com/b", Title: "B", Description: "<p>desc</p>", Content: "<p>full body</p>"},
+	}}
+	items, _, _ := buildItems(feed, "id", now)
+	if items[0].Summary != items[0].ContentText || items[0].ContentText != "hello world" {
+		t.Fatalf("description-only item: summary=%q text=%q", items[0].Summary, items[0].ContentText)
+	}
+	if items[1].Summary != "desc" || items[1].ContentText != "full body" {
+		t.Fatalf("content+description item: summary=%q text=%q", items[1].Summary, items[1].ContentText)
+	}
+}

@@ -99,23 +99,49 @@ func (s *Store) Changes(userID string, since int64, limit int) (ChangePage, erro
 	}
 	out := ChangePage{SinceSeq: since, NextSeq: since, HasMore: hasMore, Changes: make([]Change, 0, len(raw)),
 		ServerTime: s.now().UTC(), OldestRetainedSeq: status.OldestRetainedSeq}
+	// Hydrate one entity type per query. The previous version issued a point
+	// query per change row, so a 500-row page cost 500 round trips.
+	idsByType := make(map[string][]string, 4)
+	for _, x := range raw {
+		idsByType[x.typ] = append(idsByType[x.typ], x.id)
+	}
+	articles, err := s.articleSummariesByIDs(userID, idsByType["article"])
+	if err != nil {
+		return ChangePage{}, err
+	}
+	states, err := s.articleStatesByIDs(userID, idsByType["article_state"])
+	if err != nil {
+		return ChangePage{}, err
+	}
+	subscriptions, err := s.subscriptionsByIDs(userID, idsByType["subscription"])
+	if err != nil {
+		return ChangePage{}, err
+	}
+	folders := map[string]Folder{}
+	if len(idsByType["folder"]) > 0 {
+		list, err := s.ListFolders(userID)
+		if err != nil {
+			return ChangePage{}, err
+		}
+		for _, f := range list {
+			folders[f.ID] = f
+		}
+	}
 	for _, x := range raw {
 		c := Change{Seq: x.seq, Type: x.typ, ID: x.id, Op: x.op}
 		switch x.typ {
 		case "article":
-			a, err := s.articleSummaryByID(userID, x.id)
-			if errors.Is(err, ErrNotFound) {
-				c.Op = "delete"
-			} else if err != nil {
-				return ChangePage{}, err
-			} else {
+			if a, ok := articles[x.id]; ok {
 				c.Article = &a
+			} else {
+				c.Op = "delete"
 			}
 		case "article_state":
-			st, err := s.GetArticleState(userID, x.id)
-			if err == nil {
-				c.State = &st
+			st, ok := states[x.id]
+			if !ok {
+				st = ArticleState{ArticleID: x.id, Version: 1}
 			}
+			c.State = &st
 		case "bulk_article_state":
 			var b BulkChange
 			if x.body != "" && json.Unmarshal([]byte(x.body), &b) == nil {
@@ -123,24 +149,18 @@ func (s *Store) Changes(userID string, since int64, limit int) (ChangePage, erro
 			}
 		case "subscription":
 			if x.op == "upsert" {
-				sub, err := s.GetSubscription(userID, x.id)
-				if errors.Is(err, ErrNotFound) {
-					c.Op = "delete"
-				} else if err != nil {
-					return ChangePage{}, err
-				} else {
+				if sub, ok := subscriptions[x.id]; ok {
 					c.Subscription = &sub
+				} else {
+					c.Op = "delete"
 				}
 			}
 		case "folder":
 			if x.op == "upsert" {
-				f, err := s.folderByID(userID, x.id)
-				if errors.Is(err, ErrNotFound) {
-					c.Op = "delete"
-				} else if err != nil {
-					return ChangePage{}, err
-				} else {
+				if f, ok := folders[x.id]; ok {
 					c.Folder = &f
+				} else {
+					c.Op = "delete"
 				}
 			}
 		}
@@ -148,6 +168,120 @@ func (s *Store) Changes(userID string, since int64, limit int) (ChangePage, erro
 		out.NextSeq = x.seq
 	}
 	return out, nil
+}
+
+// articleSummariesByIDs loads the visible articles among ids in one query.
+func (s *Store) articleSummariesByIDs(userID string, ids []string) (map[string]ArticleSummary, error) {
+	out := make(map[string]ArticleSummary, len(ids))
+	if len(ids) == 0 {
+		return out, nil
+	}
+	args := make([]any, 0, len(ids)+2)
+	args = append(args, userID, userID)
+	for _, id := range ids {
+		args = append(args, id)
+	}
+	rows, err := s.db.Query(`SELECT a.id,s.id,a.source_id,s.folder_id,a.title,a.author,a.canonical_url,a.published_at,a.fetched_at,
+		COALESCE(NULLIF(a.published_at,0),a.fetched_at),
+		COALESCE(b.summary,''),COALESCE(st.is_read,0),COALESCE(st.is_starred,0),COALESCE(st.version,1),a.content_version,
+		EXISTS(SELECT 1 FROM article_media am WHERE am.article_id=a.id)
+		FROM articles a
+		LEFT JOIN subscriptions s ON s.source_id=a.source_id AND s.user_id=? AND s.deleted_at IS NULL
+		LEFT JOIN article_bodies b ON b.article_id=a.id
+		LEFT JOIN user_article_states st ON st.user_id=? AND st.article_id=a.id
+		WHERE a.id IN (`+placeholders(len(ids))+`) AND a.deleted_at IS NULL AND (s.id IS NOT NULL OR st.is_starred=1)`,
+		args...)
+	if err != nil {
+		return nil, err
+	}
+	defer closeRows(rows)
+	for rows.Next() {
+		var a ArticleSummary
+		var subID, folderID sql.NullString
+		var pub, fetch, sortTS int64
+		var read, starred, has int
+		if err := rows.Scan(&a.ID, &subID, &a.SourceID, &folderID, &a.Title, &a.Author, &a.URL, &pub, &fetch, &sortTS,
+			&a.Summary, &read, &starred, &a.StateVersion, &a.ContentVersion, &has); err != nil {
+			return nil, err
+		}
+		if subID.Valid {
+			v := subID.String
+			a.SubscriptionID = &v
+		}
+		if folderID.Valid {
+			v := folderID.String
+			a.FolderID = &v
+		}
+		a.PublishedAt, a.FetchedAt, a.SortAt = fromUnix(pub), fromUnix(fetch), fromUnix(sortTS)
+		a.IsRead, a.IsStarred, a.HasAssets = read != 0, starred != 0, has != 0
+		out[a.ID] = a
+	}
+	return out, rows.Err()
+}
+
+// articleStatesByIDs loads the stored state rows among ids in one query.
+func (s *Store) articleStatesByIDs(userID string, ids []string) (map[string]ArticleState, error) {
+	out := make(map[string]ArticleState, len(ids))
+	if len(ids) == 0 {
+		return out, nil
+	}
+	args := make([]any, 0, len(ids)+1)
+	args = append(args, userID)
+	for _, id := range ids {
+		args = append(args, id)
+	}
+	rows, err := s.db.Query(`SELECT article_id,is_read,is_starred,version,updated_at FROM user_article_states
+		WHERE user_id=? AND article_id IN (`+placeholders(len(ids))+`)`, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer closeRows(rows)
+	for rows.Next() {
+		var st ArticleState
+		var read, starred int
+		var updated int64
+		if err := rows.Scan(&st.ArticleID, &read, &starred, &st.Version, &updated); err != nil {
+			return nil, err
+		}
+		st.IsRead, st.IsStarred, st.UpdatedAt = read != 0, starred != 0, fromUnix(updated)
+		out[st.ArticleID] = st
+	}
+	return out, rows.Err()
+}
+
+// subscriptionsByIDs loads the visible subscriptions among ids in one query.
+func (s *Store) subscriptionsByIDs(userID string, ids []string) (map[string]Subscription, error) {
+	out := make(map[string]Subscription, len(ids))
+	if len(ids) == 0 {
+		return out, nil
+	}
+	args := make([]any, 0, len(ids)+1)
+	args = append(args, userID)
+	for _, id := range ids {
+		args = append(args, id)
+	}
+	rows, err := s.db.Query(`SELECT s.id,s.source_id,s.folder_id,
+		COALESCE(NULLIF(s.custom_title,''), NULLIF(f.title,''), f.canonical_url),
+		f.canonical_url,f.site_url,f.kind,COALESCE(st.unread_count,0),
+		s.paused,s.ttl_seconds,s.retention_days,s.max_articles,s.version,
+		s.created_at,s.updated_at,f.last_fetch_at,f.status,COALESCE(w.status,'')
+		FROM subscriptions s
+		JOIN feed_sources f ON f.id=s.source_id
+		LEFT JOIN subscription_stats st ON st.user_id=s.user_id AND st.subscription_id=s.id
+		LEFT JOIN websub_subscriptions w ON w.topic_url=COALESCE(NULLIF(f.self_url,''),f.canonical_url)
+		WHERE s.user_id=? AND s.deleted_at IS NULL AND s.id IN (`+placeholders(len(ids))+`)`, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer closeRows(rows)
+	for rows.Next() {
+		sub, err := scanSubscription(rows)
+		if err != nil {
+			return nil, err
+		}
+		out[sub.ID] = sub
+	}
+	return out, rows.Err()
 }
 
 func (s *Store) Bootstrap(userID, snapshotID, cursor string) (Bootstrap, error) {
@@ -206,18 +340,6 @@ func (s *Store) Bootstrap(userID, snapshotID, cursor string) (Bootstrap, error) 
 		}
 	}
 	return b, nil
-}
-
-func (s *Store) folderByID(userID, id string) (Folder, error) {
-	var f Folder
-	var created, updated int64
-	err := s.db.QueryRow(`SELECT id,name,position,version,created_at,updated_at FROM folders WHERE id=? AND user_id=? AND deleted_at IS NULL`, id, userID).
-		Scan(&f.ID, &f.Name, &f.Position, &f.Version, &created, &updated)
-	if errors.Is(err, sql.ErrNoRows) {
-		return Folder{}, ErrNotFound
-	}
-	f.CreatedAt, f.UpdatedAt = fromUnix(created), fromUnix(updated)
-	return f, err
 }
 
 func (s *Store) articleSummaryByID(userID, id string) (ArticleSummary, error) {

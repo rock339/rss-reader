@@ -70,9 +70,8 @@ func (s *Server) refreshSubscription(ctx context.Context, userID, subID string) 
 	if err != nil {
 		return n, err
 	}
-	if err := s.store.RefreshSubscriptionStats(userID); err != nil {
-		return n, err
-	}
+	// fetchSource already refreshes the counters of every active subscriber of
+	// the source, this caller included.
 	s.notify.Notify(userID)
 	return n, nil
 }
@@ -123,8 +122,16 @@ func (s *Server) fetchSource(ctx context.Context, sourceID string) (int, error) 
 	if res.HubURL != "" {
 		go s.ensureWebSub(context.Background(), src.ID)
 	}
+	// A user can subscribe to the same source more than once; refresh their
+	// counters once per user (scoped to this source) instead of once per
+	// subscription.
+	refreshed := make(map[string]struct{}, len(subs))
 	for _, sub := range subs {
-		_ = s.store.RefreshSubscriptionStats(sub.UserID)
+		if _, ok := refreshed[sub.UserID]; ok {
+			continue
+		}
+		refreshed[sub.UserID] = struct{}{}
+		_ = s.store.RefreshSubscriptionStatsForSource(sub.UserID, sourceID)
 		s.notify.Notify(sub.UserID)
 	}
 	return updated, nil

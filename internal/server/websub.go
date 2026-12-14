@@ -253,8 +253,13 @@ func (s *Server) handleWebSubPush(w http.ResponseWriter, r *http.Request) {
 	next := s.nextPoll(subs, time.Now())
 	_ = s.store.UpdateSourceAfterFetch(src.ID, res.Title, res.SiteURL, res.Kind, src.ETag, src.LastModified, res.GUIDPolicy, "active", "", unixTime(next), 0)
 	_ = s.store.SetSourceWebSub(src.ID, firstNonEmpty(res.HubURL, src.HubURL), firstNonEmpty(res.SelfURL, self))
+	refreshed := make(map[string]struct{}, len(subs))
 	for _, x := range subs {
-		_ = s.store.RefreshSubscriptionStats(x.UserID)
+		if _, ok := refreshed[x.UserID]; ok {
+			continue
+		}
+		refreshed[x.UserID] = struct{}{}
+		_ = s.store.RefreshSubscriptionStatsForSource(x.UserID, src.ID)
 		s.notify.Notify(x.UserID)
 	}
 	w.WriteHeader(http.StatusNoContent)

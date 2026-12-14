@@ -92,8 +92,11 @@ func TestAPILatency100k(t *testing.T) {
 	p50, p95 := samples[49], samples[94]
 	rss := processRSSMiB()
 	t.Logf("api_list_100k p50=%s p95=%s samples=100 articles=100000 rss_mib=%d", p50, p95, rss)
-	if p95 > 200*time.Millisecond {
-		t.Fatalf("p95 %s exceeds 200ms budget", p95)
+	// The list endpoint is keyset paginated and index-ordered, so a page must
+	// not depend on the total row count. 5 ms leaves room for CI noise; before
+	// articles_global_sort_idx existed this was 155 ms at the same data size.
+	if p95 > 5*time.Millisecond {
+		t.Fatalf("p95 %s exceeds 5ms budget", p95)
 	}
 	if rss > 256 {
 		t.Fatalf("process RSS %d MiB exceeds 256 MiB budget", rss)

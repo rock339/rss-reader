@@ -426,6 +426,24 @@ func (s *Store) SetSourceNextPoll(id string, next time.Time, status string) erro
 }
 
 func (s *Store) RefreshSubscriptionStats(userID string) error {
+	return s.refreshSubscriptionStats(userID, nil)
+}
+
+// RefreshSubscriptionStatsForSource recomputes the cached counters only for the
+// subscriptions that point at one source. A fetch changes exactly one source,
+// so recomputing every subscription of every subscriber is wasted work (it made
+// a fetch with N subscribers do N full-user aggregations).
+func (s *Store) RefreshSubscriptionStatsForSource(userID, sourceID string) error {
+	return s.refreshSubscriptionStats(userID, &sourceID)
+}
+
+func (s *Store) refreshSubscriptionStats(userID string, sourceID *string) error {
+	where := "s.user_id=? AND s.deleted_at IS NULL"
+	args := []any{unix(s.now()), userID}
+	if sourceID != nil {
+		where += " AND s.source_id=?"
+		args = append(args, *sourceID)
+	}
 	_, err := s.db.Exec(`INSERT INTO subscription_stats(user_id,subscription_id,unread_count,newest_article_at,updated_at)
 		SELECT s.user_id,s.id,
 			COALESCE(SUM(CASE WHEN a.id IS NOT NULL AND (st.is_read IS NULL OR st.is_read=0) THEN 1 ELSE 0 END),0),
@@ -433,11 +451,11 @@ func (s *Store) RefreshSubscriptionStats(userID string) error {
 		FROM subscriptions s
 		LEFT JOIN articles a ON a.source_id=s.source_id AND a.deleted_at IS NULL
 		LEFT JOIN user_article_states st ON st.user_id=s.user_id AND st.article_id=a.id
-		WHERE s.user_id=? AND s.deleted_at IS NULL
+		WHERE `+where+`
 		GROUP BY s.user_id,s.id
 		ON CONFLICT(user_id,subscription_id) DO UPDATE SET
 			unread_count=excluded.unread_count,newest_article_at=excluded.newest_article_at,updated_at=excluded.updated_at`,
-		unix(s.now()), userID)
+		args...)
 	return err
 }
 

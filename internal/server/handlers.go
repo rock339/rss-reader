@@ -543,22 +543,30 @@ func (s *Server) handleBatchState(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write(rec.Body)
 		return
 	}
-	results := make([]map[string]any, 0, len(req.Items))
-	var maxSeq int64
+	// One transaction for the whole batch: the previous implementation opened a
+	// transaction per item (200 items = 200 commits).
+	inputs := make([]store.StateInput, 0, len(req.Items))
 	for _, item := range req.Items {
-		if item.ArticleID == "" || (item.IsRead == nil && item.IsStarred == nil) {
-			results = append(results, map[string]any{"article_id": item.ArticleID, "ok": false, "error": map[string]any{"code": "validation_failed", "title": "Invalid item", "status": 422}})
+		inputs = append(inputs, store.StateInput{ArticleID: item.ArticleID, IsRead: item.IsRead, IsStarred: item.IsStarred})
+	}
+	outcomes, maxSeq, err := s.store.SetArticleStates(u.ID, inputs)
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	results := make([]map[string]any, 0, len(outcomes))
+	for i, outcome := range outcomes {
+		articleID := req.Items[i].ArticleID
+		if outcome.Err != nil {
+			code, title, status := "not_found", "Not found", http.StatusNotFound
+			if errors.Is(outcome.Err, store.ErrInvalid) {
+				code, title, status = "validation_failed", "Invalid item", http.StatusUnprocessableEntity
+			}
+			results = append(results, map[string]any{"article_id": articleID, "ok": false,
+				"error": map[string]any{"code": code, "title": title, "status": status}})
 			continue
 		}
-		st, seq, err := s.store.SetArticleState(u.ID, item.ArticleID, item.IsRead, item.IsStarred)
-		if err != nil {
-			results = append(results, map[string]any{"article_id": item.ArticleID, "ok": false, "error": map[string]any{"code": "not_found", "title": "Not found", "status": 404}})
-			continue
-		}
-		if seq > maxSeq {
-			maxSeq = seq
-		}
-		results = append(results, map[string]any{"article_id": item.ArticleID, "ok": true, "state": st})
+		results = append(results, map[string]any{"article_id": articleID, "ok": true, "state": outcome.State})
 	}
 	body, _ := json.Marshal(map[string]any{"seq": maxSeq, "results": results})
 	s.notify.Notify(u.ID)

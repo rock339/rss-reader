@@ -205,6 +205,48 @@ func TestAPISingleUserFlow(t *testing.T) {
 		t.Fatalf("ids filter: %d %s", res.StatusCode, data)
 	}
 
+	// The batch endpoint applies everything in one transaction and reports
+	// per-item failures without failing the whole request.
+	secondID := ""
+	for _, a := range articles.Items {
+		if a.Title == "Second" {
+			secondID = a.ID
+		}
+	}
+	res, data = call(t, ts, "POST", "/articles/state:batch", tok, map[string]any{
+		"mutation_id": "00000000-0000-7000-8000-000000000002",
+		"items": []map[string]any{
+			{"article_id": secondID, "is_read": true},
+			{"article_id": "00000000-0000-7000-8000-00000000dead", "is_read": true},
+			{},
+		},
+	})
+	if res.StatusCode != 200 {
+		t.Fatalf("batch state: %d %s", res.StatusCode, data)
+	}
+	var batch struct {
+		Seq     int64 `json:"seq"`
+		Results []struct {
+			OK    bool `json:"ok"`
+			Error struct {
+				Code string `json:"code"`
+			} `json:"error"`
+		} `json:"results"`
+	}
+	_ = json.Unmarshal(data, &batch)
+	if len(batch.Results) != 3 || batch.Seq == 0 {
+		t.Fatalf("batch results: %s", data)
+	}
+	if !batch.Results[0].OK {
+		t.Fatalf("existing article should succeed: %s", data)
+	}
+	if batch.Results[1].OK || batch.Results[1].Error.Code != "not_found" {
+		t.Fatalf("unknown article should be not_found: %s", data)
+	}
+	if batch.Results[2].OK || batch.Results[2].Error.Code != "validation_failed" {
+		t.Fatalf("empty item should be validation_failed: %s", data)
+	}
+
 	res, data = call(t, ts, "GET", "/sync/changes?since_seq=0", tok, nil)
 	if res.StatusCode != 200 || !bytes.Contains(data, []byte(`"type":"article"`)) || !bytes.Contains(data, []byte(`"type":"article_state"`)) {
 		t.Fatalf("changes: %d %s", res.StatusCode, data)

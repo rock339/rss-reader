@@ -13,6 +13,7 @@ import ForgotPasswordView from './views/ForgotPasswordView.vue'
 import ResetPasswordView from './views/ResetPasswordView.vue'
 import AccountView from './views/AccountView.vue'
 import AdminView from './views/AdminView.vue'
+import { fmtArticleTime } from './format.js'
 
 const user = ref(null)
 const email = ref('')
@@ -399,13 +400,6 @@ async function refresh() {
   }
 }
 
-function fmt(t) {
-  if (!t) return ''
-  const d = new Date(t)
-  if (Number.isNaN(d.getTime())) return ''
-  return d.toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' })
-}
-
 onMounted(async () => {
   try { theme.value = localStorage.getItem(themeKey) || 'dark' } catch { /* privacy */ }
   applyTheme()
@@ -536,7 +530,7 @@ onMounted(async () => {
         <div class="item-title">{{ a.title }}</div>
         <div class="item-meta">
           <span>{{ a.author || '未知作者' }}</span>
-          <span>{{ fmt(a.published_at) }}</span>
+          <span>{{ fmtArticleTime(a.published_at, a.fetched_at) }}</span>
           <span v-if="a.pending_read || a.pending_starred" class="sync-state">待同步</span>
           <button class="star" type="button" :aria-label="a.is_starred ? '取消收藏' : '收藏'" :class="{ on: a.is_starred }" @click="toggleStar(a, $event)">★</button>
         </div>
@@ -550,7 +544,7 @@ onMounted(async () => {
         <h2>{{ selected.title }}</h2>
         <p class="byline">
           <span>{{ selected.author || '未知作者' }}</span>
-          <span>{{ fmt(selected.published_at) }}</span>
+          <span>{{ fmtArticleTime(selected.published_at, selected.fetched_at) }}</span>
           <a :href="selected.url" target="_blank" rel="noreferrer noopener">原文</a>
         </p>
         <div class="reader-actions">
