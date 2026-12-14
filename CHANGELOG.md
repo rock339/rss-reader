@@ -26,6 +26,7 @@
 - 新增 [docs/API.md](docs/API.md) 完整 API 参考。
 - 一键启动脚本 `scripts/quickstart.sh` 与 `make quickstart`；compose 去掉强制密码与密钥，默认走首次启动向导。
 - 数据库迁移 v5：`settings`、`audit_log`、`sessions.last_seen_at`。
+- 维护任务新增凭据清理：过期/已吊销会话与令牌、180 天前操作审计。
 
 **测试**
 

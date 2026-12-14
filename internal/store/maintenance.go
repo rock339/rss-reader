@@ -42,6 +42,19 @@ func (s *Store) CleanupChanges(retention time.Duration) (int64, error) {
 	if _, err := tx.Exec(`DELETE FROM auth_audit WHERE created_at < ?`, unix(now.Add(-90*24*time.Hour))); err != nil {
 		return 0, err
 	}
+	// Credential housekeeping: drop expired sessions/tokens and old revocations
+	// so the tables do not grow without bound on long-lived instances.
+	if _, err := tx.Exec(`DELETE FROM sessions WHERE expires_at < ? OR (revoked_at IS NOT NULL AND revoked_at < ?)`,
+		unix(now), unix(now.Add(-7*24*time.Hour))); err != nil {
+		return 0, err
+	}
+	if _, err := tx.Exec(`DELETE FROM api_tokens WHERE (expires_at IS NOT NULL AND expires_at < ?) OR (revoked_at IS NOT NULL AND revoked_at < ?)`,
+		unix(now), unix(now.Add(-7*24*time.Hour))); err != nil {
+		return 0, err
+	}
+	if _, err := tx.Exec(`DELETE FROM audit_log WHERE created_at < ?`, unix(now.Add(-180*24*time.Hour))); err != nil {
+		return 0, err
+	}
 	if _, err := tx.Exec(`INSERT INTO article_fts(article_fts) VALUES('optimize')`); err != nil {
 		return 0, err
 	}

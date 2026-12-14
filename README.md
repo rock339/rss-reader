@@ -400,7 +400,7 @@ GNU General Public License v3.0，全文见 [LICENSE](LICENSE)。
 
 | 项 | 命令 | 结果 |
 |---|---|---|
-| Go 单测 | `go test ./...` | 通过（feed / store / server / migrate；含 API 契约 4 个 + 账户/管理 9 个测试函数） |
+| Go 单测 | `go test ./...` | 51 个测试函数通过（feed / store / server / migrate；含 API 契约 4、账户/管理 9、store 生命周期与清理 3） |
 | 静态检查 | `go vet ./...` | 无输出 |
 | Web 测试 | `cd web && npm test` | outbox 8/8 + Vitest 流程 14/14 通过 |
 | Web 构建 | `npm run build` | 成功（产物到 `internal/server/dist`） |
