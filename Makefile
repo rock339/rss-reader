@@ -1,4 +1,4 @@
-.PHONY: web build run test test-all lint bench perf clean
+.PHONY: web build run test test-all lint bench perf clean quickstart
 
 web:
 	cd web && npm ci && npm run build
@@ -8,6 +8,9 @@ build: web
 
 run: build
 	./bin/rssd
+
+quickstart:
+	./scripts/quickstart.sh
 
 web/node_modules:
 	cd web && npm ci

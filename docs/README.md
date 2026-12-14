@@ -6,6 +6,7 @@
 
 | 文档 | 内容 |
 |---|---|
+| [API.md](API.md) | **HTTP API 参考**：认证、错误码、分页、幂等、账户与管理端点、curl 示例 |
 | [RELEASE-NOTES-v0.1.0.md](RELEASE-NOTES-v0.1.0.md) | v0.1.0 发布范围、验证方式与未验证项 |
 | [DELIVERY.md](DELIVERY.md) | 交付清单：已实现、已验证证据、未验证项与剩余风险 |
 | [MIGRATION.md](MIGRATION.md) | 从 OPML / FreshRSS SQLite 迁移的做法与边界 |
@@ -35,8 +36,8 @@
 
 | 文档 | 内容 |
 |---|---|
-| [IOS-ENV.md](IOS-ENV.md) | iOS 原生环境评估（当前沙箱无 Xcode，未创建工程） |
-| [ANDROID-ENV.md](ANDROID-ENV.md) | Android 原生环境评估（当前沙箱无 JDK/SDK，未创建工程） |
+| [IOS-ENV.md](IOS-ENV.md) | iOS 原生环境评估与后续进展（已建工程，未编译） |
+| [ANDROID-ENV.md](ANDROID-ENV.md) | Android 原生环境评估与后续进展（已建工程并构建通过） |
 
 ## 部署
 

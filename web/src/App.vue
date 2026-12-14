@@ -7,6 +7,10 @@ import {
   replay,
   saveOutbox
 } from './outbox.js'
+import SetupView from './views/SetupView.vue'
+import RegisterView from './views/RegisterView.vue'
+import AccountView from './views/AccountView.vue'
+import AdminView from './views/AdminView.vue'
 
 const user = ref(null)
 const email = ref('')
@@ -29,6 +33,11 @@ const outboxQueue = ref([])
 const flushing = ref(false)
 const theme = ref('dark')
 const mobileNav = ref(false)
+const needsSetup = ref(false)
+const siteName = ref('RSS Reader')
+const allowRegistration = ref(false)
+const view = ref('articles')
+const authMode = ref('login')
 const cacheKey = 'rss-reader-articles-v1'
 const userKey = 'rss-reader-user-v1'
 const detailKey = 'rss-reader-details-v1'
@@ -134,6 +143,8 @@ async function login() {
       body: JSON.stringify({ email: email.value, password: password.value })
     })
     user.value = data.user
+    authMode.value = 'login'
+    view.value = 'articles'
     try { localStorage.setItem(userKey, JSON.stringify(data.user)) } catch { /* quota/privacy */ }
     await loadAll()
     await flushOutbox()
@@ -142,6 +153,38 @@ async function login() {
   } finally {
     busy.value = false
   }
+}
+
+async function loadMeta() {
+  try {
+    const meta = await api('/meta')
+    needsSetup.value = !!meta.needs_setup
+    siteName.value = meta.site_name || 'RSS Reader'
+    allowRegistration.value = !!(meta.registration || (meta.features && meta.features.registration))
+  } catch {
+    // Older server or offline: assume the instance is already initialised and
+    // fall back to the login screen.
+  }
+}
+
+function onAuthenticated(u) {
+  user.value = u
+  needsSetup.value = false
+  authMode.value = 'login'
+  view.value = 'articles'
+  try { localStorage.setItem(userKey, JSON.stringify(u)) } catch { /* quota/privacy */ }
+  loadAll().then(flushOutbox).catch(() => { /* offline cache stays */ })
+}
+
+async function logout() {
+  try {
+    await api('/auth/logout', { method: 'POST' })
+  } catch {
+    // Session may already be revoked; local state is cleared regardless.
+  }
+  user.value = null
+  view.value = 'articles'
+  try { localStorage.removeItem(userKey) } catch { /* privacy */ }
 }
 
 async function loadAll() {
@@ -363,6 +406,11 @@ onMounted(async () => {
   window.addEventListener('online', () => { offline.value = false; flushOutbox() })
   window.addEventListener('offline', () => { offline.value = true })
   window.setInterval(() => { if (outboxQueue.value.length) flushOutbox() }, 10000)
+  await loadMeta()
+  if (needsSetup.value) {
+    loading.value = false
+    return
+  }
   try {
     user.value = await api('/me')
     try { localStorage.setItem(userKey, JSON.stringify(user.value)) } catch { /* quota/privacy */ }
@@ -378,30 +426,42 @@ onMounted(async () => {
 </script>
 
 <template>
-  <main v-if="!user" class="login">
+  <SetupView v-if="needsSetup" :api="api" :site-name="siteName" @done="onAuthenticated" />
+  <RegisterView
+    v-else-if="!user && authMode === 'register'"
+    :api="api"
+    :site-name="siteName"
+    @done="onAuthenticated"
+    @back="authMode = 'login'"
+  />
+  <main v-else-if="!user" class="login">
     <form class="login-card" @submit.prevent="login">
-      <h1>RSS Reader</h1>
+      <h1>{{ siteName }}</h1>
       <p class="muted">自托管、离线优先的阅读器</p>
       <label>邮箱<input v-model="email" type="email" autocomplete="username" placeholder="admin@example.com" required /></label>
       <label>密码<input v-model="password" type="password" autocomplete="current-password" required /></label>
       <button :disabled="busy">{{ busy ? '登录中…' : '登录' }}</button>
+      <button v-if="allowRegistration" type="button" class="ghost" @click="authMode = 'register'">创建账户</button>
       <p v-if="error" class="error">{{ error }}</p>
     </form>
   </main>
 
-  <div v-else class="shell">
+  <div v-else class="shell" :class="{ single: view !== 'articles' }">
     <header class="topbar">
       <strong class="brand">RSS</strong>
-      <button class="ghost menu-button" type="button" aria-label="打开订阅导航" @click="mobileNav = !mobileNav">☰</button>
-      <input v-model="query" class="search" placeholder="搜索标题 / 正文" @input="onSearchInput" />
+      <button v-if="view === 'articles'" class="ghost menu-button" type="button" aria-label="打开订阅导航" @click="mobileNav = !mobileNav">☰</button>
+      <input v-if="view === 'articles'" v-model="query" class="search" placeholder="搜索标题 / 正文" @input="onSearchInput" />
       <button class="ghost" type="button" :aria-label="theme === 'dark' ? '切换浅色主题' : '切换深色主题'" @click="toggleTheme">{{ theme === 'dark' ? '浅色' : '深色' }}</button>
-      <button class="ghost" type="button" :disabled="busy" @click="refresh">{{ busy ? '刷新中…' : '刷新' }}</button>
+      <button v-if="view === 'articles'" class="ghost" type="button" :disabled="busy" @click="refresh">{{ busy ? '刷新中…' : '刷新' }}</button>
+      <button v-if="user.role === 'admin'" class="ghost" type="button" :class="{ active: view === 'admin' }" @click="view = view === 'admin' ? 'articles' : 'admin'">管理</button>
+      <button class="ghost" type="button" :class="{ active: view === 'account' }" @click="view = view === 'account' ? 'articles' : 'account'">账户</button>
+      <button class="ghost" type="button" @click="logout">退出</button>
       <span v-if="offline" class="badge">离线</span>
       <span v-if="pending" class="badge badge-pending">{{ pending }} 待同步</span>
       <span class="badge">{{ unreadCount }} 未读</span>
     </header>
 
-    <aside class="sidebar" :class="{ open: mobileNav }" :data-state="mobileNav ? 'expanded' : 'collapsed'">
+    <aside v-if="view === 'articles'" class="sidebar" :class="{ open: mobileNav }" :data-state="mobileNav ? 'expanded' : 'collapsed'">
       <button class="nav" :class="{ active: !selectedSub }" @click="selectSub('')">
         全部文章<span>{{ articles.length }}</span>
       </button>
@@ -428,9 +488,9 @@ onMounted(async () => {
         <button :disabled="busy">订阅</button>
       </form>
     </aside>
-    <div v-if="mobileNav" class="scrim" @click="mobileNav = false"></div>
+    <div v-if="view === 'articles' && mobileNav" class="scrim" @click="mobileNav = false"></div>
 
-    <section class="list">
+    <section v-if="view === 'articles'" class="list">
       <div v-if="loading" class="empty">加载中…</div>
       <div v-else-if="!filtered.length" class="empty">没有文章。粘贴一个 Feed URL 开始。</div>
       <article
@@ -450,7 +510,7 @@ onMounted(async () => {
       </article>
     </section>
 
-    <section class="reader" :class="{ open: !!selected }">
+    <section v-if="view === 'articles'" class="reader" :class="{ open: !!selected }">
       <button class="reader-back" type="button" @click="selected = null">← 返回列表</button>
       <div v-if="!selected" class="empty">选择一篇文章</div>
       <template v-else>
@@ -469,6 +529,18 @@ onMounted(async () => {
         <div class="content" v-html="selected.content_html || '<p>' + (selected.summary || '') + '</p>'"></div>
       </template>
     </section>
+
+    <AccountView
+      v-if="view === 'account'"
+      :api="api"
+      :user="user"
+      @logout="logout"
+    />
+    <AdminView
+      v-else-if="view === 'admin' && user.role === 'admin'"
+      :api="api"
+      :current-user="user"
+    />
 
     <p v-if="error" class="toast" @click="error = ''">{{ error }}</p>
   </div>

@@ -46,7 +46,7 @@ func DefaultConfig() Config {
 		DBPath:                  "./data/rss.db",
 		DataDir:                 "./data",
 		AdminEmail:              "admin@example.com",
-		AdminPassword:           "admin12345",
+		AdminPassword:           "",
 		FetchInterval:           30 * time.Second,
 		DefaultTTL:              3600,
 		SessionTTL:              30 * 24 * time.Hour,
@@ -82,10 +82,19 @@ func New(cfg Config) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
-	admin, err := st.EnsureAdmin(cfg.AdminEmail, cfg.AdminPassword)
-	if err != nil {
-		_ = st.Close()
-		return nil, err
+	// Bootstrap admin only when an explicit password is configured. Otherwise
+	// the first visitor completes the setup wizard at /setup.
+	var admin store.User
+	if strings.TrimSpace(cfg.AdminPassword) != "" {
+		if len([]rune(cfg.AdminPassword)) < 8 {
+			_ = st.Close()
+			return nil, fmt.Errorf("admin password must be at least 8 characters")
+		}
+		admin, err = st.EnsureAdmin(cfg.AdminEmail, cfg.AdminPassword)
+		if err != nil {
+			_ = st.Close()
+			return nil, err
+		}
 	}
 	var box *SecretBox
 	if len(cfg.SecretKey) > 0 {
@@ -131,11 +140,28 @@ func (s *Server) Handler() http.Handler {
 func (s *Server) routes() {
 	mux := s.mux
 	mux.HandleFunc("GET /api/v1/meta", s.handleMeta)
+	mux.HandleFunc("POST /api/v1/setup", s.handleSetup)
 	mux.HandleFunc("POST /api/v1/auth/login", s.handleLogin)
+	mux.HandleFunc("POST /api/v1/auth/register", s.handleRegister)
+	mux.HandleFunc("POST /api/v1/auth/logout", s.auth(s.handleLogout))
 	mux.HandleFunc("POST /api/v1/auth/tokens", s.handleCreateToken)
 	mux.HandleFunc("DELETE /api/v1/auth/tokens/{token_id}", s.auth(s.handleRevokeToken))
 	mux.HandleFunc("GET /api/v1/me", s.auth(s.handleMe))
+	mux.HandleFunc("PATCH /api/v1/me", s.auth(s.handleUpdateMe))
+	mux.HandleFunc("DELETE /api/v1/me", s.auth(s.handleDeleteMe))
+	mux.HandleFunc("POST /api/v1/me/password", s.auth(s.handleChangePassword))
+	mux.HandleFunc("GET /api/v1/me/sessions", s.auth(s.handleListSessions))
+	mux.HandleFunc("DELETE /api/v1/me/sessions", s.auth(s.handleRevokeOtherSessions))
+	mux.HandleFunc("DELETE /api/v1/me/sessions/{session_id}", s.auth(s.handleRevokeSession))
+	mux.HandleFunc("GET /api/v1/me/tokens", s.auth(s.handleListTokens))
 	mux.HandleFunc("GET /api/v1/admin/auth-audit", s.auth(s.handleAuthAudit))
+	mux.HandleFunc("GET /api/v1/admin/audit-log", s.auth(s.handleAuditLog))
+	mux.HandleFunc("GET /api/v1/admin/users", s.auth(s.handleListUsers))
+	mux.HandleFunc("POST /api/v1/admin/users", s.auth(s.handleCreateUser))
+	mux.HandleFunc("PATCH /api/v1/admin/users/{user_id}", s.auth(s.handleUpdateUser))
+	mux.HandleFunc("DELETE /api/v1/admin/users/{user_id}", s.auth(s.handleDeleteUser))
+	mux.HandleFunc("GET /api/v1/admin/settings", s.auth(s.handleGetSettings))
+	mux.HandleFunc("PATCH /api/v1/admin/settings", s.auth(s.handleUpdateSettings))
 
 	mux.HandleFunc("GET /api/v1/folders", s.auth(s.handleListFolders))
 	mux.HandleFunc("POST /api/v1/folders", s.auth(s.handleCreateFolder))
@@ -221,52 +247,67 @@ const (
 	userKey ctxKey = iota
 	viaCookieKey
 	requestIDKey
+	authMetaKey
 )
+
+// authMeta records how the request authenticated so account endpoints can mark
+// the current session/token and revoke everything else.
+type authMeta struct {
+	SessionID string
+	TokenID   string
+	ViaCookie bool
+}
 
 func (s *Server) auth(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		u, viaCookie, err := s.authenticate(r)
+		u, meta, err := s.authenticate(r)
 		if err != nil {
 			writeProblem(w, r, http.StatusUnauthorized, "unauthorized", "missing or invalid credentials", nil)
 			return
 		}
-		if viaCookie && isMutating(r.Method) && !s.sameOrigin(r) {
+		if meta.ViaCookie && isMutating(r.Method) && !s.sameOrigin(r) {
 			writeProblem(w, r, http.StatusForbidden, "csrf_origin_mismatch", "cross-origin cookie request denied", nil)
 			return
 		}
 		ctx := context.WithValue(r.Context(), userKey, u)
-		ctx = context.WithValue(ctx, viaCookieKey, viaCookie)
+		ctx = context.WithValue(ctx, viaCookieKey, meta.ViaCookie)
+		ctx = context.WithValue(ctx, authMetaKey, meta)
 		next(w, r.WithContext(ctx))
 	}
 }
 
-func (s *Server) authenticate(r *http.Request) (store.User, bool, error) {
+func (s *Server) authenticate(r *http.Request) (store.User, authMeta, error) {
 	if h := r.Header.Get("Authorization"); h != "" {
 		if strings.HasPrefix(h, "GoogleLogin ") {
 			t := strings.TrimSpace(strings.TrimPrefix(h, "GoogleLogin "))
 			t = strings.TrimPrefix(t, "auth=")
-			u, err := s.store.UserByAPIToken(strings.TrimSpace(t))
-			return u, false, err
+			u, tokenID, err := s.store.UserAndTokenByAPIToken(strings.TrimSpace(t))
+			return u, authMeta{TokenID: tokenID}, err
 		}
 		parts := strings.SplitN(h, " ", 2)
 		if len(parts) != 2 || !strings.EqualFold(parts[0], "Bearer") {
-			return store.User{}, false, store.ErrNotFound
+			return store.User{}, authMeta{}, store.ErrNotFound
 		}
-		u, err := s.store.UserByAPIToken(strings.TrimSpace(parts[1]))
-		return u, false, err
+		u, tokenID, err := s.store.UserAndTokenByAPIToken(strings.TrimSpace(parts[1]))
+		return u, authMeta{TokenID: tokenID}, err
 	}
 	if strings.HasSuffix(r.URL.Path, "/edit-tag") {
 		_ = r.ParseForm()
 		if t := r.FormValue("T"); t != "" {
-			u, err := s.store.UserByAPIToken(t)
-			return u, false, err
+			u, tokenID, err := s.store.UserAndTokenByAPIToken(t)
+			return u, authMeta{TokenID: tokenID}, err
 		}
 	}
 	if c, err := r.Cookie("rss_session"); err == nil && c.Value != "" {
-		u, err := s.store.UserBySessionToken(c.Value)
-		return u, true, err
+		u, sessionID, err := s.store.UserAndSessionByToken(c.Value)
+		return u, authMeta{SessionID: sessionID, ViaCookie: true}, err
 	}
-	return store.User{}, false, store.ErrNotFound
+	return store.User{}, authMeta{}, store.ErrNotFound
+}
+
+func metaFrom(r *http.Request) authMeta {
+	m, _ := r.Context().Value(authMetaKey).(authMeta)
+	return m
 }
 
 func userFrom(r *http.Request) store.User {
@@ -409,6 +450,10 @@ func (s *Server) fail(w http.ResponseWriter, r *http.Request, err error) {
 		writeProblem(w, r, http.StatusConflict, "version_conflict", "resource was modified", nil)
 	case errors.Is(err, store.ErrCursorAhead):
 		writeProblem(w, r, http.StatusConflict, "cursor_ahead", "since_seq is ahead of the server", nil)
+	case errors.Is(err, store.ErrLastAdmin):
+		writeProblem(w, r, http.StatusConflict, "last_admin_protected", "at least one active admin must remain", nil)
+	case errors.Is(err, store.ErrPasswordMismatch):
+		writeProblem(w, r, http.StatusForbidden, "invalid_password", "current password is incorrect", nil)
 	case errors.Is(err, store.ErrSyncReset):
 		writeProblem(w, r, http.StatusGone, "sync_reset_required", "cursor is older than the retention window", nil)
 	case errors.Is(err, store.ErrInvalid):

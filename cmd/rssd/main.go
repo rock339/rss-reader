@@ -21,8 +21,8 @@ func main() {
 	flag.StringVar(&cfg.Addr, "addr", env("RSS_ADDR", cfg.Addr), "HTTP listen address")
 	flag.StringVar(&cfg.DBPath, "db", env("RSS_DB", cfg.DBPath), "SQLite database path")
 	flag.StringVar(&cfg.DataDir, "data", env("RSS_DATA_DIR", cfg.DataDir), "data directory (assets)")
-	flag.StringVar(&cfg.AdminEmail, "admin-email", env("RSS_ADMIN_EMAIL", cfg.AdminEmail), "initial admin email")
-	flag.StringVar(&cfg.AdminPassword, "admin-password", env("RSS_ADMIN_PASSWORD", cfg.AdminPassword), "initial admin password")
+	flag.StringVar(&cfg.AdminEmail, "admin-email", env("RSS_ADMIN_EMAIL", cfg.AdminEmail), "initial admin email (optional; empty password uses /setup)")
+	flag.StringVar(&cfg.AdminPassword, "admin-password", env("RSS_ADMIN_PASSWORD", cfg.AdminPassword), "initial admin password (empty: first-run setup wizard)")
 	allowPrivate := flag.Bool("allow-private", envBool("RSS_ALLOW_PRIVATE", false), "allow private/loopback feed URLs (tests only)")
 	changeRetention := flag.Duration("change-retention", envDuration("RSS_CHANGE_RETENTION", cfg.ChangeRetention), "sync change retention window")
 	cleanupInterval := flag.Duration("cleanup-interval", envDuration("RSS_CLEANUP_INTERVAL", cfg.CleanupInterval), "maintenance interval")
@@ -40,8 +40,8 @@ func main() {
 	}
 	cfg.SecretKey = key
 
-	if cfg.AdminPassword == "admin12345" {
-		slog.Warn("using default admin password; set RSS_ADMIN_PASSWORD before exposing the service")
+	if cfg.AdminPassword == "" {
+		slog.Info("no admin password configured; complete the first-run wizard at /setup")
 	}
 	if err := os.MkdirAll(cfg.DataDir, 0o755); err != nil {
 		slog.Error("create data dir", "error", err)

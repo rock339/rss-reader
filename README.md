@@ -2,7 +2,7 @@
 
 自托管、离线优先的 RSS 阅读器，功能范围参考 FreshRSS：订阅管理、抓取调度、去重、增量同步、离线缓存、全文抓取与图片代理、WebSub、全文搜索、多用户隔离。
 
-服务端为 Go 单二进制 + SQLite，Web 端为 Vue3 + 手写 CSS（不使用第三方 UI 组件库），Android 为 Kotlin + Jetpack Compose，iOS 为 SwiftUI + URLSession + Keychain，三端共用 `/api/v1` HTTP 契约。当前版本 **v0.1.0**，处于单用户纵切可运行、三端客户端落地阶段（移动端源码完整，构建/测试执行情况见下）。
+服务端为 Go 单二进制 + SQLite，Web 端为 Vue3 + 手写 CSS（不使用第三方 UI 组件库），Android 为 Kotlin + Jetpack Compose，iOS 为 SwiftUI + URLSession + Keychain，三端共用 `/api/v1` HTTP 契约。当前版本 **v0.1.0**，单实例多用户可用：首次启动向导、账户全生命周期、管理后台、离线阅读与增量同步均已落地（构建/测试执行情况见下）。
 
 - 版本与变更：[VERSION](VERSION)、[CHANGELOG.md](CHANGELOG.md)、[v0.1.0 Release Notes](docs/RELEASE-NOTES-v0.1.0.md)
 - 文档索引：[docs/README.md](docs/README.md)
@@ -41,8 +41,11 @@
 
 **账户与安全**
 
-- bcrypt 密码；session cookie（HttpOnly / SameSite=Strict / 写请求 Origin 校验）；设备 Bearer token 只存 SHA-256，可撤销。
-- API 与登录分别令牌桶限流；登录成功/失败写 `auth_audit`（IP 只存哈希）。
+- 首次启动无内置密码：`/setup` 向导创建第一个管理员；也可用 `RSS_ADMIN_PASSWORD` 预置。
+- 自助注册（默认关闭，管理员在设置中开启）、登录/登出、改密（吊销其他会话与设备令牌）、会话列表与吊销、账户停用与软删除。
+- 管理后台：用户管理（分页/搜索/角色/状态/删除，最后一个管理员受保护）、系统设置（站点名、注册开关）、操作审计与登录审计（分页）。
+- bcrypt 密码；session cookie（HttpOnly / SameSite=Strict / 写请求 Origin 校验）；设备 Bearer token 只存 SHA-256，可撤销；停用/删除用户立即失效全部凭据。
+- API 与登录分别令牌桶限流；登录成功/失败写 `auth_audit`（IP 只存哈希），管理操作写 `audit_log`。
 - SSRF 防护（仅 http/https、拒绝私有与回环地址、重定向逐跳校验）；CSP/HSTS/Referrer-Policy/Permissions-Policy/COOP/CORP/nosniff。
 - 所有用户态查询带 `user_id`；文章、assets、jobs、订阅均做跨用户隔离校验。
 
@@ -119,26 +122,51 @@ clients/
 └── README.md         # 三端契约、构建步骤与实测结果
 ```
 
-## 快速开始
+## 快速开始（从零到可用）
 
-要求：Go 1.26+；构建 Web 需要 Node 20+（本环境实测 Node 22 / npm 10）。
+要求：Go 1.26+；Web 构建需要 Node 20+（本环境实测 Node 22 / npm 10）。
 
-### 后端（含 Web 构建）
+### 方式一：一键脚本（推荐）
 
 ```sh
-make build          # cd web && npm ci && npm run build，然后 go build -o bin/rssd ./cmd/rssd
-./bin/rssd          # 默认 :8080，数据库 ./data/rss.db，媒体目录 ./data
+git clone <repo> && cd rss-reader
+./scripts/quickstart.sh
 ```
 
-不使用 `make` 时等价于：
+脚本会安装 Web 依赖、构建 Web 与单二进制（`bin/rssd`），再以 `./data` 为数据目录启动。
+
+打开 <http://127.0.0.1:8080>：首次启动没有账户，页面进入**创建管理员向导**，设置站点名称、管理员邮箱与密码后即完成初始化并自动登录。
+
+- 想跳过向导、预置管理员：`RSS_ADMIN_EMAIL=owner@example.com RSS_ADMIN_PASSWORD='至少8位' ./scripts/quickstart.sh`
+- 再次启动会直接使用已有数据与账户；管理员可在「管理 → 用户」继续创建账户
+
+### 方式二：Docker Compose
+
+```sh
+docker compose up -d --build
+# 打开 http://127.0.0.1:8080/setup 完成首次初始化
+```
+
+数据在命名卷 `rss-data`。容器以 UID/GID 10001 非 root 运行、只读根文件系统、丢弃全部 capability。启用 WebSub 时再设置 `RSS_BASE_URL` 与 `RSS_SECRET_KEY`（`openssl rand -base64 32`）。
+
+### 方式三：手动构建
 
 ```sh
 cd web && npm ci && npm run build && cd ..
 go build -o bin/rssd ./cmd/rssd
-./bin/rssd
+./bin/rssd          # 默认 :8080，数据库 ./data/rss.db，媒体目录 ./data
 ```
 
 `go:embed` 要求 `internal/server/dist/` 存在，否则 `go build` 会报 `pattern dist: no matching files found`——先构建 Web 即可。
+
+### 初始化之后
+
+1. 「账户」页：修改密码、查看并吊销登录会话/设备令牌、停用或删除账户（改密与删除会吊销其他凭据）。
+2. 管理员「管理」页：
+   - 用户：创建、搜索、分页浏览，调整角色/状态，删除账户（最后一个管理员受保护）
+   - 设置：站点名称、是否开放自助注册
+   - 审计：操作审计与登录审计，均支持分页
+3. 回到首页粘贴 Feed URL 开始订阅；离线阅读、增量同步与图片缓存对三端一致。
 
 ### Web 开发模式（前后端分离）
 
@@ -152,20 +180,6 @@ cd web && npm ci && npm run dev   # http://127.0.0.1:5173
 
 代理目标可用 `VITE_API_PROXY` 覆盖。
 
-### 首次登录
-
-打开 <http://127.0.0.1:8080>，默认管理员：
-
-```text
-admin@example.com / admin12345
-```
-
-**生产部署前必须改密码**：
-
-```sh
-RSS_ADMIN_PASSWORD='change-me' ./bin/rssd
-```
-
 ### 配置
 
 | 参数 | 环境变量 | 默认 | 说明 |
@@ -173,8 +187,8 @@ RSS_ADMIN_PASSWORD='change-me' ./bin/rssd
 | `-addr` | `RSS_ADDR` | `:8080` | 监听地址 |
 | `-db` | `RSS_DB` | `./data/rss.db` | SQLite 文件 |
 | `-data` | `RSS_DATA_DIR` | `./data` | 图片等媒体目录 |
-| `-admin-email` | `RSS_ADMIN_EMAIL` | `admin@example.com` | 初始管理员 |
-| `-admin-password` | `RSS_ADMIN_PASSWORD` | `admin12345` | 初始密码 |
+| `-admin-email` | `RSS_ADMIN_EMAIL` | `admin@example.com` | 预置管理员邮箱（仅配合密码使用） |
+| `-admin-password` | `RSS_ADMIN_PASSWORD` | 空 | 预置管理员密码；**空则进入首次启动向导** |
 | `-allow-private` | `RSS_ALLOW_PRIVATE` | `false` | 允许私有/回环地址（仅测试） |
 | `-change-retention` | `RSS_CHANGE_RETENTION` | `720h` | `sync_changes` 保留窗口 |
 | `-cleanup-interval` | `RSS_CLEANUP_INTERVAL` | `1h` | 清理任务周期 |
@@ -222,7 +236,7 @@ cd clients/ios && xcodebuild -project RssReader.xcodeproj -scheme RssReader test
 BASE=http://127.0.0.1:8080/api/v1
 TOKEN=$(curl -sS -X POST $BASE/auth/tokens \
   -H 'Content-Type: application/json' \
-  -d '{"email":"admin@example.com","password":"admin12345","name":"cli"}' \
+  -d '{"email":"owner@example.com","password":"你的密码","name":"cli"}' \
   | python3 -c 'import sys,json;print(json.load(sys.stdin)["token"])')
 
 curl -sS "$BASE/articles?state=unread&limit=50" -H "Authorization: Bearer $TOKEN"
@@ -230,9 +244,12 @@ curl -sS "$BASE/articles?state=unread&limit=50" -H "Authorization: Bearer $TOKEN
 
 | 分组 | 端点 | 说明 |
 |---|---|---|
-| 元信息 | `GET /meta` | API 版本、能力开关、限额 |
-| 认证 | `POST /auth/login`、`POST /auth/tokens`、`DELETE /auth/tokens/{id}`、`GET /me` | 会话登录、设备 token 签发/撤销、当前用户 |
-| 审计 | `GET /admin/auth-audit` | 登录成功/失败记录（管理员） |
+| 元信息 | `GET /meta` | API 版本、`needs_setup`、注册开关、站点名、能力开关、限额 |
+| 初始化 | `POST /setup` | 无用户时创建首个管理员（仅首次） |
+| 认证 | `POST /auth/register`、`POST /auth/login`、`POST /auth/logout`、`POST /auth/tokens`、`DELETE /auth/tokens/{id}`、`GET /me` | 注册（需开启）、会话登录/登出、设备令牌签发/撤销、当前用户 |
+| 账户 | `PATCH/DELETE /me`、`POST /me/password`、`GET /me/sessions`、`DELETE /me/sessions/{id}`、`DELETE /me/sessions`、`GET /me/tokens` | 自助停用/删除、改密、会话与设备令牌管理 |
+| 管理 | `GET/POST /admin/users`、`PATCH/DELETE /admin/users/{id}`、`GET/PATCH /admin/settings`、`GET /admin/audit-log` | 用户管理（分页）、系统设置、操作审计 |
+| 审计 | `GET /admin/auth-audit` | 登录成功/失败记录（管理员，分页） |
 | 文件夹 | `GET/POST /folders`、`PATCH/DELETE /folders/{id}` | CRUD；删除后订阅移入未分类并产生同步事件 |
 | 订阅 | `GET/POST /subscriptions`、`GET/PATCH/DELETE /subscriptions/{id}` | CRUD、单源刷新 |
 | 订阅批量 | `POST /subscriptions/import`、`GET /subscriptions/export` | OPML 导入/导出 |
@@ -244,9 +261,11 @@ curl -sS "$BASE/articles?state=unread&limit=50" -H "Authorization: Bearer $TOKEN
 | WebSub | `GET/POST /websub/callback` | challenge 与 push 回调 |
 | GReader | `/accounts/ClientLogin`、`/reader/api/0/{token,subscription/list,unread-count,edit-tag}` | 最小兼容子集（`/api/v1` 下另有别名） |
 
-限额（`GET /meta`）：单次批量状态 200、文章批量补水 50、`sync/changes` 最多 1000、长轮询最长 25 秒、单图 10 MiB、OPML 最多 1000 条。
+限额（`GET /meta`）：单次批量状态 200、文章批量补水 50、`sync/changes` 最多 1000、长轮询最长 25 秒、单图 10 MiB、OPML 最多 1000 条、管理列表单页 200。
 
-错误统一为 `application/problem+json`，含稳定 `code`（如 `validation_failed`、`rate_limited`）。
+错误统一为 `application/problem+json`，含稳定 `code`（如 `validation_failed`、`rate_limited`、`last_admin_protected`）。分页统一 `limit` + `cursor` + `next_cursor`，写状态使用 `mutation_id` + `Idempotency-Key` 幂等。
+
+完整请求/响应、错误码表与 curl 示例见 **[docs/API.md](docs/API.md)**。
 
 ## 部署
 
@@ -255,13 +274,13 @@ curl -sS "$BASE/articles?state=unread&limit=50" -H "Authorization: Bearer $TOKEN
 ### Docker
 
 ```sh
-export RSS_ADMIN_PASSWORD='change-me'
-mkdir -p deploy && openssl rand -base64 32 > deploy/secret.key && chmod 600 deploy/secret.key
 docker compose up -d --build
-curl -fsS http://127.0.0.1:8080/api/v1/meta
+# 首次启动：打开 http://127.0.0.1:8080/setup 创建管理员
 ```
 
-数据在命名卷 `rss-data` 的 `/data`；容器以 UID/GID 10001 非 root 运行，只读根文件系统，`/tmp` 为 tmpfs，丢弃全部 capability。compose 固定挂载 `deploy/secret.key`，即使不启用 WebSub 也需要该文件存在（或改 compose）。
+- 可选：`RSS_ADMIN_EMAIL` + `RSS_ADMIN_PASSWORD`（≥8 位）预置管理员，跳过向导。
+- WebSub 可选：设置 `RSS_BASE_URL` 与 `RSS_SECRET_KEY`（`openssl rand -base64 32`）；不设置则关闭 WebSub。
+- 数据在命名卷 `rss-data` 的 `/data`；容器以 UID/GID 10001 非 root 运行，只读根文件系统，`/tmp` 为 tmpfs，丢弃全部 capability。
 
 ### systemd
 
@@ -372,7 +391,7 @@ GNU General Public License v3.0，全文见 [LICENSE](LICENSE)。
 **AI Agent 完成的部分**
 
 - 服务端全部实现：抓取/解析/清洗、SQLite schema 与查询、同步协议、长轮询、图片代理、全文抽取、WebSub、FTS5、限流与审计、GReader 最小子集。
-- 测试：Go 单测覆盖 store/feed/server/migrate；Web outbox 的 Node 测试与 Vitest 组件测试；Android JVM 单测与 Compose UI 测试；iOS XCTest；性能门槛测试（`RUN_PERF=1`）。
+- 测试：Go 单测覆盖 store/feed/server/migrate；Web outbox 的 Node 测试与 Vitest 流程测试（登录、订阅、离线 outbox、首次引导、注册、账户、管理后台）；Android JVM 单测与 Compose UI 测试；iOS XCTest；性能门槛测试（`RUN_PERF=1`）。
 - Web 端 Vue3 界面与手写 CSS（`--ds-*` 变量体系）；Android Compose 与 iOS SwiftUI 客户端（共用同一 HTTP 契约，映射同一套 `--ds-*` tokens）。
 - 部署与运维脚本、阶段文档、性能优化记录（含前后对比数据）。
 - 文档整理：README、CHANGELOG、VERSION、docs 索引与本 Release Notes。
@@ -381,9 +400,9 @@ GNU General Public License v3.0，全文见 [LICENSE](LICENSE)。
 
 | 项 | 命令 | 结果 |
 |---|---|---|
-| Go 单测 | `go test ./...` | 通过（feed / store / server / migrate；含新增 API 契约测试 4 个函数 13 个用例） |
+| Go 单测 | `go test ./...` | 通过（feed / store / server / migrate；含 API 契约 4 个 + 账户/管理 9 个测试函数） |
 | 静态检查 | `go vet ./...` | 无输出 |
-| Web 测试 | `cd web && npm test` | outbox 8/8 + Vitest 组件 6/6 通过 |
+| Web 测试 | `cd web && npm test` | outbox 8/8 + Vitest 流程 14/14 通过 |
 | Web 构建 | `npm run build` | 成功（产物到 `internal/server/dist`） |
 | Android 构建 | `./gradlew assembleDebug` | 成功（`app-debug.apk`，18 MB） |
 | Android 单测 | `./gradlew testDebugUnitTest` | 17/17 通过 |

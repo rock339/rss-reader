@@ -2,33 +2,31 @@
 
 ## Docker Compose
 
-1. 生成 WebSub 密钥（启用 WebSub 时必需）：
-
-```sh
-mkdir -p deploy
-openssl rand -base64 32 > deploy/secret.key
-chmod 600 deploy/secret.key
-```
-
-2. 准备环境变量：
-
-```sh
-export RSS_ADMIN_PASSWORD='change-me'
-# 可选：启用 WebSub，必须是外部可达的 HTTPS 地址
-export RSS_BASE_URL='https://rss.example.com'
-```
-
-3. 启动：
+1. 启动（首次启动进入 `/setup` 向导创建管理员）：
 
 ```sh
 docker compose up -d --build
 docker compose ps
-curl -fsS http://127.0.0.1:8080/api/v1/meta
+curl -fsS http://127.0.0.1:8080/api/v1/meta   # needs_setup: true
 ```
 
-数据在命名卷 `rss-data` 的 `/data`。容器以 UID/GID 10001 非 root 运行，根文件系统只读，`/tmp` 为 tmpfs，丢弃全部 capability。
+可选：用环境变量预置管理员并跳过向导：
 
-未启用 WebSub 时仍会挂载 `deploy/secret.key`；需要存在该文件，或修改 compose 去掉 secret 并删除 `RSS_SECRET_KEY_FILE`。
+```sh
+export RSS_ADMIN_EMAIL='owner@example.com'
+export RSS_ADMIN_PASSWORD='至少8位'
+docker compose up -d --build
+```
+
+可选：启用 WebSub（需要外部可达的 HTTPS 地址与 32 字节密钥）：
+
+```sh
+export RSS_BASE_URL='https://rss.example.com'
+export RSS_SECRET_KEY="$(openssl rand -base64 32)"
+docker compose up -d --build
+```
+
+数据在命名卷 `rss-data` 的 `/data`。容器以 UID/GID 10001 非 root 运行，根文件系统只读，`/tmp` 为 tmpfs，丢弃全部 capability。WebSub 关闭时不需要任何密钥文件。
 
 ## systemd
 
@@ -47,11 +45,13 @@ sudo install -d -m 0750 -o root -g rssreader /etc/rss-reader
 sudo cp deploy/rss-reader.env.example /etc/rss-reader/rss-reader.env
 sudo chmod 600 /etc/rss-reader/rss-reader.env
 sudo editor /etc/rss-reader/rss-reader.env
-# WebSub 密钥
+# 可选：启用 WebSub 时生成密钥
 sudo openssl rand -base64 32 | sudo tee /etc/rss-reader/secret.key >/dev/null
 sudo chown rssreader:rssreader /etc/rss-reader/secret.key
 sudo chmod 600 /etc/rss-reader/secret.key
 ```
+
+首次启动后打开 `http://<host>:8080/setup` 创建管理员；也可在 env 文件里设置 `RSS_ADMIN_EMAIL` / `RSS_ADMIN_PASSWORD` 预置。
 
 3. 安装 unit：
 

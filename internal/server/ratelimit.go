@@ -74,6 +74,7 @@ func (s *Server) rateLimit(next http.Handler) http.Handler {
 			return
 		}
 		login := r.URL.Path == "/api/v1/auth/login" || r.URL.Path == "/api/v1/auth/tokens" ||
+			r.URL.Path == "/api/v1/auth/register" || r.URL.Path == "/api/v1/setup" ||
 			r.URL.Path == "/accounts/ClientLogin"
 		limiter := s.apiLimiter
 		limit := s.cfg.RateLimitPerMinute

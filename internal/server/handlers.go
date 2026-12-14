@@ -17,9 +17,22 @@ import (
 )
 
 func (s *Server) handleMeta(w http.ResponseWriter, r *http.Request) {
+	users, err := s.store.CountUsers()
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	settings, err := s.store.Settings()
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"api_version": "v1",
-		"server_time": time.Now().UTC(),
+		"api_version":  "v1",
+		"server_time":  time.Now().UTC(),
+		"needs_setup":  users == 0,
+		"registration": settings.AllowRegistration,
+		"site_name":    settings.SiteName,
 		"features": map[string]bool{
 			"long_poll":      true,
 			"sync_bootstrap": true,
@@ -28,6 +41,8 @@ func (s *Server) handleMeta(w http.ResponseWriter, r *http.Request) {
 			"fulltext":       true,
 			"websub":         s.cfg.BaseURL != "",
 			"search":         true,
+			"registration":   settings.AllowRegistration,
+			"admin_console":  true,
 		},
 		"limits": map[string]int{
 			"max_batch_state":       200,
@@ -36,6 +51,7 @@ func (s *Server) handleMeta(w http.ResponseWriter, r *http.Request) {
 			"long_poll_max_seconds": 25,
 			"asset_max_bytes":       10 << 20,
 			"opml_max_entries":      1000,
+			"max_page_size":         200,
 		},
 	})
 }
@@ -57,11 +73,17 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.recordAuth(r, req.Email, u.ID, true, "ok")
-	token, expires, err := s.store.CreateSession(u.ID, s.cfg.SessionTTL)
+	token, _, expires, err := s.store.CreateSession(u.ID, r.UserAgent(), hashIP(clientIP(r)), s.cfg.SessionTTL)
 	if err != nil {
 		s.fail(w, r, err)
 		return
 	}
+	s.setSessionCookie(w, r, token, expires)
+	writeJSON(w, http.StatusOK, map[string]any{"user": u, "expires_at": expires.UTC()})
+}
+
+// setSessionCookie issues the HttpOnly session cookie used by the Web client.
+func (s *Server) setSessionCookie(w http.ResponseWriter, r *http.Request, token string, expires time.Time) {
 	http.SetCookie(w, &http.Cookie{
 		Name:     "rss_session",
 		Value:    token,
@@ -71,7 +93,17 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		SameSite: http.SameSiteStrictMode,
 		MaxAge:   int(s.cfg.SessionTTL.Seconds()),
 	})
-	writeJSON(w, http.StatusOK, map[string]any{"user": u, "expires_at": expires.UTC()})
+}
+
+func (s *Server) clearSessionCookie(w http.ResponseWriter) {
+	http.SetCookie(w, &http.Cookie{
+		Name:     "rss_session",
+		Value:    "",
+		Path:     "/",
+		HttpOnly: true,
+		SameSite: http.SameSiteStrictMode,
+		MaxAge:   -1,
+	})
 }
 
 type tokenRequest struct {
@@ -106,6 +138,7 @@ func (s *Server) handleCreateToken(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, r, err)
 		return
 	}
+	s.audit(r, u.ID, "token_create", "token", id, req.Name)
 	writeJSON(w, http.StatusCreated, map[string]any{"token": token, "token_id": id, "expires_at": expires.UTC(), "scopes": req.Scopes})
 }
 
@@ -116,17 +149,15 @@ func (s *Server) recordAuth(r *http.Request, email, userID string, success bool,
 }
 
 func (s *Server) handleAuthAudit(w http.ResponseWriter, r *http.Request) {
-	u := userFrom(r)
-	if u.Role != "admin" {
-		writeProblem(w, r, http.StatusForbidden, "forbidden", "admin only", nil)
+	if _, ok := s.requireAdmin(w, r); !ok {
 		return
 	}
-	items, err := s.store.ListAuthAudit(intQuery(r, "limit", 100, 1, 500))
+	items, next, err := s.store.ListAuthAuditPage(r.URL.Query().Get("cursor"), intQuery(r, "limit", 100, 1, 500))
 	if err != nil {
 		s.fail(w, r, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"items": items})
+	writeJSON(w, http.StatusOK, map[string]any{"items": items, "next_cursor": next})
 }
 
 func (s *Server) handleRevokeToken(w http.ResponseWriter, r *http.Request) {
@@ -135,6 +166,7 @@ func (s *Server) handleRevokeToken(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, r, err)
 		return
 	}
+	s.audit(r, u.ID, "token_revoke", "token", r.PathValue("token_id"), "")
 	noContent(w)
 }
 

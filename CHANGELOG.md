@@ -4,7 +4,32 @@
 
 ## [Unreleased]
 
-暂无。
+### Added
+
+**账户全生命周期**
+
+- 首次启动引导：无用户时 `GET /meta` 返回 `needs_setup`，`POST /api/v1/setup` 创建首个管理员并自动登录；不再内置默认密码（`RSS_ADMIN_PASSWORD` 仍可预置）。
+- 自助注册（默认关闭，管理员在设置中开启）、登出、改密（保留当前会话/令牌，吊销其余）、会话列表与吊销、设备令牌列表与吊销。
+- 自助停用与软删除账户（需密码确认）；停用/删除立即吊销全部会话与设备令牌。
+- 最后一个启用管理员保护：禁止自我停用/删除，也禁止管理接口把最后管理员降级或停用。
+
+**管理后台**
+
+- 用户管理：分页/搜索/状态过滤、创建、改角色、启停、软删除。
+- 系统设置：站点名称、是否开放自助注册；`/meta` 对外暴露站点名与注册开关。
+- 操作审计（`audit_log`）与登录审计（`auth_audit`）分页接口；管理操作与账户操作均落审计。
+- Web 管理后台三页（用户/设置/审计）与账户页，沿用 `--ds-*` 设计变量。
+
+**API 与运维**
+
+- 新增账户与管理端点，统一 `limit` + `cursor` + `next_cursor` 分页；错误码补充 `invalid_password`、`registration_disabled`、`last_admin_protected`、`self_action_forbidden`、`setup_required`、`setup_already_completed`。
+- 新增 [docs/API.md](docs/API.md) 完整 API 参考。
+- 一键启动脚本 `scripts/quickstart.sh` 与 `make quickstart`；compose 去掉强制密码与密钥，默认走首次启动向导。
+- 数据库迁移 v5：`settings`、`audit_log`、`sessions.last_seen_at`。
+
+**测试**
+
+- 后端新增账户/会话/管理/权限边界 httptest；Web 新增首次引导、注册、账户、管理后台流程测试。
 
 ## [0.1.0] - 2026-12-15
 

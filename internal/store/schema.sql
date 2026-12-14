@@ -37,7 +37,7 @@ CREATE TABLE schema_migrations (
 ) STRICT;
 
 INSERT INTO schema_migrations(version, applied_at)
-VALUES (4, CAST(strftime('%s', 'now') AS INTEGER));
+VALUES (5, CAST(strftime('%s', 'now') AS INTEGER));
 
 -- ---------------------------------------------------------------------------
 -- Identity and tenancy
@@ -70,6 +70,7 @@ CREATE TABLE sessions (
     user_agent  TEXT NOT NULL DEFAULT '',
     ip_hash     TEXT NOT NULL DEFAULT '',
     created_at  INTEGER NOT NULL,
+    last_seen_at INTEGER NOT NULL DEFAULT 0,
     revoked_at  INTEGER
 ) STRICT;
 
@@ -102,6 +103,30 @@ CREATE TABLE auth_audit (
 ) STRICT;
 
 CREATE INDEX auth_audit_created_idx ON auth_audit(created_at DESC);
+
+-- Instance-wide settings edited from the admin console. Values are strings;
+-- booleans are stored as 'true'/'false' and parsed by the store layer.
+CREATE TABLE settings (
+    key         TEXT PRIMARY KEY,
+    value       TEXT NOT NULL DEFAULT '',
+    updated_at  INTEGER NOT NULL
+) STRICT;
+
+-- Administrative and account-lifecycle audit trail (separate from login
+-- attempts in auth_audit so both can be paginated independently).
+CREATE TABLE audit_log (
+    id           TEXT PRIMARY KEY,
+    actor_id     TEXT,
+    action       TEXT NOT NULL,
+    target_type  TEXT NOT NULL DEFAULT '',
+    target_id    TEXT NOT NULL DEFAULT '',
+    detail       TEXT NOT NULL DEFAULT '',
+    ip_hash      TEXT NOT NULL DEFAULT '',
+    created_at   INTEGER NOT NULL
+) STRICT;
+
+CREATE INDEX audit_log_created_idx ON audit_log(created_at DESC, id DESC);
+CREATE INDEX audit_log_actor_idx ON audit_log(actor_id, created_at DESC);
 
 -- ---------------------------------------------------------------------------
 -- Folders and subscriptions

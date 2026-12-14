@@ -94,7 +94,13 @@ func (s *Store) migrate() error {
 			version = 3
 		}
 		if version < 4 {
-			return s.migrateV4()
+			if err := s.migrateV4(); err != nil {
+				return err
+			}
+			version = 4
+		}
+		if version < 5 {
+			return s.migrateV5()
 		}
 		return nil
 	}
@@ -173,6 +179,46 @@ func (s *Store) migrateV3() error {
 		return fmt.Errorf("backfill article_fts: %w", err)
 	}
 	if _, err := tx.Exec(`INSERT INTO schema_migrations(version,applied_at) VALUES(3,?)`, unix(s.now())); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (s *Store) migrateV5() error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	hasLastSeen, err := s.columnExists(tx, "sessions", "last_seen_at")
+	if err != nil {
+		return err
+	}
+	if !hasLastSeen {
+		if _, err := tx.Exec(`ALTER TABLE sessions ADD COLUMN last_seen_at INTEGER NOT NULL DEFAULT 0`); err != nil {
+			return fmt.Errorf("add sessions.last_seen_at: %w", err)
+		}
+	}
+	if _, err := tx.Exec(`CREATE TABLE IF NOT EXISTS settings (
+		key TEXT PRIMARY KEY, value TEXT NOT NULL DEFAULT '', updated_at INTEGER NOT NULL
+	) STRICT`); err != nil {
+		return fmt.Errorf("create settings: %w", err)
+	}
+	if _, err := tx.Exec(`CREATE TABLE IF NOT EXISTS audit_log (
+		id TEXT PRIMARY KEY, actor_id TEXT, action TEXT NOT NULL,
+		target_type TEXT NOT NULL DEFAULT '', target_id TEXT NOT NULL DEFAULT '',
+		detail TEXT NOT NULL DEFAULT '', ip_hash TEXT NOT NULL DEFAULT '',
+		created_at INTEGER NOT NULL
+	) STRICT`); err != nil {
+		return fmt.Errorf("create audit_log: %w", err)
+	}
+	if _, err := tx.Exec(`CREATE INDEX IF NOT EXISTS audit_log_created_idx ON audit_log(created_at DESC, id DESC)`); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`CREATE INDEX IF NOT EXISTS audit_log_actor_idx ON audit_log(actor_id, created_at DESC)`); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`INSERT INTO schema_migrations(version,applied_at) VALUES(5,?)`, unix(s.now())); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -281,6 +327,13 @@ func sha256Hex(s string) string {
 }
 
 func unix(t time.Time) int64 { return t.UTC().Unix() }
+func truncate(v string, n int) string {
+	runes := []rune(v)
+	if len(runes) <= n {
+		return v
+	}
+	return string(runes[:n])
+}
 func fromUnix(v int64) time.Time {
 	if v <= 0 {
 		return time.Time{}
@@ -429,33 +482,54 @@ func (s *Store) UserByID(id string) (User, error) {
 	return u, err
 }
 
-func (s *Store) CreateSession(userID string, ttl time.Duration) (string, time.Time, error) {
+func (s *Store) CreateSession(userID, userAgent, ipHash string, ttl time.Duration) (string, string, time.Time, error) {
 	token, hash, err := randomToken()
 	if err != nil {
-		return "", time.Time{}, err
+		return "", "", time.Time{}, err
 	}
+	now := unix(s.now())
 	expires := s.now().Add(ttl)
-	_, err = s.db.Exec(`INSERT INTO sessions(id,user_id,token_hash,expires_at,created_at) VALUES(?,?,?,?,?)`,
-		uuid.Must(uuid.NewV7()).String(), userID, hash, unix(expires), unix(s.now()))
+	id := uuid.Must(uuid.NewV7()).String()
+	_, err = s.db.Exec(`INSERT INTO sessions(id,user_id,token_hash,expires_at,user_agent,ip_hash,created_at,last_seen_at)
+		VALUES(?,?,?,?,?,?,?,?)`, id, userID, hash, unix(expires), truncate(userAgent, 255), ipHash, now, now)
 	if err != nil {
-		return "", time.Time{}, err
+		return "", "", time.Time{}, err
 	}
-	return token, expires, nil
+	return token, id, expires, nil
 }
 
+// UserBySessionToken resolves a cookie session token. Disabled or deleted
+// users are rejected even when the session itself is still valid.
 func (s *Store) UserBySessionToken(token string) (User, error) {
+	u, _, err := s.UserAndSessionByToken(token)
+	return u, err
+}
+
+// UserAndSessionByToken also returns the session id so handlers can mark the
+// current session and support "revoke other sessions".
+func (s *Store) UserAndSessionByToken(token string) (User, string, error) {
 	var u User
-	var created int64
-	err := s.db.QueryRow(`SELECT u.id,u.email,u.role,u.status,u.quota_bytes,u.created_at
+	var created, lastSeen int64
+	var sessionID string
+	err := s.db.QueryRow(`SELECT u.id,u.email,u.role,u.status,u.quota_bytes,u.created_at,s.id,COALESCE(s.last_seen_at,0)
 		FROM sessions s JOIN users u ON u.id=s.user_id
-		WHERE s.token_hash=? AND s.revoked_at IS NULL AND s.expires_at>? AND u.deleted_at IS NULL`,
+		WHERE s.token_hash=? AND s.revoked_at IS NULL AND s.expires_at>?
+		  AND u.deleted_at IS NULL AND u.status='active'`,
 		hashToken(token), unix(s.now())).
-		Scan(&u.ID, &u.Email, &u.Role, &u.Status, &u.Quota, &created)
+		Scan(&u.ID, &u.Email, &u.Role, &u.Status, &u.Quota, &created, &sessionID, &lastSeen)
 	if errors.Is(err, sql.ErrNoRows) {
-		return User{}, ErrNotFound
+		return User{}, "", ErrNotFound
+	}
+	if err != nil {
+		return User{}, "", err
 	}
 	u.CreatedAt = fromUnix(created)
-	return u, err
+	// Best-effort activity tracking, at most once per five minutes.
+	now := unix(s.now())
+	if now-lastSeen > 300 {
+		_, _ = s.db.Exec(`UPDATE sessions SET last_seen_at=? WHERE id=?`, now, sessionID)
+	}
+	return u, sessionID, nil
 }
 
 func (s *Store) CreateAPIToken(userID, name string, scopes string, ttl time.Duration) (string, string, time.Time, error) {
@@ -482,18 +556,34 @@ func (s *Store) CreateAPIToken(userID, name string, scopes string, ttl time.Dura
 }
 
 func (s *Store) UserByAPIToken(token string) (User, error) {
+	u, _, err := s.UserAndTokenByAPIToken(token)
+	return u, err
+}
+
+// UserAndTokenByAPIToken also returns the token id, used to keep the current
+// device signed in when the password changes.
+func (s *Store) UserAndTokenByAPIToken(token string) (User, string, error) {
 	var u User
-	var created int64
-	err := s.db.QueryRow(`SELECT u.id,u.email,u.role,u.status,u.quota_bytes,u.created_at
+	var created, lastUsed int64
+	var tokenID string
+	err := s.db.QueryRow(`SELECT u.id,u.email,u.role,u.status,u.quota_bytes,u.created_at,t.id,COALESCE(t.last_used_at,0)
 		FROM api_tokens t JOIN users u ON u.id=t.user_id
-		WHERE t.token_hash=? AND t.revoked_at IS NULL AND (t.expires_at IS NULL OR t.expires_at>?) AND u.deleted_at IS NULL`,
+		WHERE t.token_hash=? AND t.revoked_at IS NULL AND (t.expires_at IS NULL OR t.expires_at>?)
+		  AND u.deleted_at IS NULL AND u.status='active'`,
 		hashToken(token), unix(s.now())).
-		Scan(&u.ID, &u.Email, &u.Role, &u.Status, &u.Quota, &created)
+		Scan(&u.ID, &u.Email, &u.Role, &u.Status, &u.Quota, &created, &tokenID, &lastUsed)
 	if errors.Is(err, sql.ErrNoRows) {
-		return User{}, ErrNotFound
+		return User{}, "", ErrNotFound
+	}
+	if err != nil {
+		return User{}, "", err
 	}
 	u.CreatedAt = fromUnix(created)
-	return u, err
+	now := unix(s.now())
+	if now-lastUsed > 300 {
+		_, _ = s.db.Exec(`UPDATE api_tokens SET last_used_at=? WHERE id=?`, now, tokenID)
+	}
+	return u, tokenID, nil
 }
 
 func (s *Store) RevokeToken(userID, tokenID string) error {
