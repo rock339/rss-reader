@@ -100,7 +100,13 @@ func (s *Store) migrate() error {
 			version = 4
 		}
 		if version < 5 {
-			return s.migrateV5()
+			if err := s.migrateV5(); err != nil {
+				return err
+			}
+			version = 5
+		}
+		if version < 6 {
+			return s.migrateV6()
 		}
 		return nil
 	}
@@ -184,6 +190,31 @@ func (s *Store) migrateV3() error {
 	return tx.Commit()
 }
 
+func (s *Store) migrateV6() error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.Exec(`CREATE TABLE IF NOT EXISTS password_resets (
+		id TEXT PRIMARY KEY, user_id TEXT NOT NULL, token_hash TEXT NOT NULL,
+		created_by TEXT, expires_at INTEGER NOT NULL, used_at INTEGER,
+		created_at INTEGER NOT NULL
+	) STRICT`); err != nil {
+		return fmt.Errorf("create password_resets: %w", err)
+	}
+	if _, err := tx.Exec(`CREATE UNIQUE INDEX IF NOT EXISTS password_resets_token_uq ON password_resets(token_hash)`); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`CREATE INDEX IF NOT EXISTS password_resets_user_idx ON password_resets(user_id, created_at DESC)`); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`INSERT INTO schema_migrations(version,applied_at) VALUES(6,?)`, unix(s.now())); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
 func (s *Store) migrateV5() error {
 	tx, err := s.db.Begin()
 	if err != nil {
@@ -251,7 +282,7 @@ func (s *Store) columnExists(tx *sql.Tx, table, column string) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }() // read-only PRAGMA cursor
 	for rows.Next() {
 		var cid int
 		var name, typ string
@@ -327,6 +358,11 @@ func sha256Hex(s string) string {
 }
 
 func unix(t time.Time) int64 { return t.UTC().Unix() }
+
+// closeRows intentionally ignores Close errors on read-only cursors: rows have
+// already been consumed and a close failure cannot change the outcome.
+func closeRows(rows *sql.Rows) { _ = rows.Close() }
+
 func truncate(v string, n int) string {
 	runes := []rune(v)
 	if len(runes) <= n {
@@ -645,7 +681,7 @@ func (s *Store) ListFolders(userID string) ([]Folder, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer closeRows(rows)
 	out := make([]Folder, 0)
 	for rows.Next() {
 		var f Folder
@@ -732,12 +768,12 @@ func (s *Store) DeleteFolder(userID, id string) error {
 	for rows.Next() {
 		var sid string
 		if err := rows.Scan(&sid); err != nil {
-			rows.Close()
+			closeRows(rows)
 			return err
 		}
 		subIDs = append(subIDs, sid)
 	}
-	rows.Close()
+	closeRows(rows)
 	if _, err := tx.Exec(`UPDATE subscriptions SET folder_id=NULL,updated_at=?,version=version+1 WHERE user_id=? AND folder_id=? AND deleted_at IS NULL`, now, userID, id); err != nil {
 		return err
 	}

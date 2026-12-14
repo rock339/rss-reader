@@ -93,7 +93,7 @@ func (s *Store) DueWebSubRenewals(now time.Time, within time.Duration) ([]WebSub
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer closeRows(rows)
 	var out []WebSubSub
 	for rows.Next() {
 		var w WebSubSub

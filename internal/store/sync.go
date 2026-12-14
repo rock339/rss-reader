@@ -69,7 +69,7 @@ func (s *Store) Changes(userID string, since int64, limit int) (ChangePage, erro
 	if err != nil {
 		return ChangePage{}, err
 	}
-	defer rows.Close()
+	defer closeRows(rows)
 	raw := make([]struct {
 		seq  int64
 		typ  string
@@ -300,12 +300,12 @@ func (s *Store) MarkAllRead(userID string, folderID, subscriptionID *string, bef
 	for rows.Next() {
 		var id string
 		if err := rows.Scan(&id); err != nil {
-			rows.Close()
+			closeRows(rows)
 			return BulkChange{}, 0, err
 		}
 		ids = append(ids, id)
 	}
-	rows.Close()
+	closeRows(rows)
 	for _, id := range ids {
 		if _, err := tx.Exec(`INSERT INTO user_article_states(user_id,article_id,is_read,is_starred,read_at,version,updated_at)
 			VALUES(?,?,1,0,?,1,?)

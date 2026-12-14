@@ -29,7 +29,11 @@ func main() {
 		slog.Error("open target", "error", err)
 		os.Exit(1)
 	}
-	defer app.Close()
+	defer func() {
+		if err := app.Close(); err != nil {
+			slog.Warn("close store", "error", err)
+		}
+	}()
 	st, err := migrate.FreshRSS(context.Background(), app, *fresh, *fetch)
 	if err != nil {
 		slog.Error("migration failed", "error", err)

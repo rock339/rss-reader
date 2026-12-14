@@ -68,12 +68,12 @@ func (s *Store) SetFulltext(userID, articleID, title, html, text string) (Articl
 	for rows.Next() {
 		var u string
 		if err := rows.Scan(&u); err != nil {
-			rows.Close()
+			_ = rows.Close() // the scan error is the failure we report
 			return Article{}, err
 		}
 		users = append(users, u)
 	}
-	rows.Close()
+	_ = rows.Close() // read-only cursor; close errors cannot change the result
 	for _, u := range users {
 		if err := s.emit(tx, u, "article", articleID, "upsert", now); err != nil {
 			return Article{}, err

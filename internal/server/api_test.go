@@ -45,7 +45,7 @@ func token(t *testing.T, ts *httptest.Server) string {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer res.Body.Close()
+	defer closeBody(t, res.Body)
 	var out struct {
 		Token string `json:"token"`
 	}
@@ -83,7 +83,7 @@ func call(t *testing.T, ts *httptest.Server, method, path, tok string, body any,
 		t.Fatal(err)
 	}
 	data, _ := io.ReadAll(res.Body)
-	res.Body.Close()
+	closeBody(t, res.Body)
 	return res, data
 }
 
@@ -230,7 +230,7 @@ func TestAPISingleUserFlow(t *testing.T) {
 		t.Fatal(err)
 	}
 	assetBody, _ := io.ReadAll(assetRes.Body)
-	assetRes.Body.Close()
+	closeBody(t, assetRes.Body)
 	if assetRes.StatusCode != 200 || len(assetBody) != 8 || assetRes.Header.Get("Content-Type") != "image/png" {
 		t.Fatalf("asset: %d %q %v", assetRes.StatusCode, assetBody, assetRes.Header)
 	}
@@ -244,7 +244,9 @@ func TestOPMLImportExport(t *testing.T) {
 	mw := multipart.NewWriter(&buf)
 	_ = mw.WriteField("folder_id", "")
 	fw, _ := mw.CreateFormFile("file", "subs.opml")
-	_, _ = fw.Write([]byte(fmt.Sprintf(`<?xml version="1.0"?><opml version="2.0"><body><outline text="Tech"><outline text="Test" type="rss" xmlUrl="%s"/></outline></body></opml>`, feedSrv.URL)))
+	if _, err := fmt.Fprintf(fw, `<?xml version="1.0"?><opml version="2.0"><body><outline text="Tech"><outline text="Test" type="rss" xmlUrl="%s"/></outline></body></opml>`, feedSrv.URL); err != nil {
+		t.Fatal(err)
+	}
 	_ = mw.Close()
 	req, _ := http.NewRequest("POST", ts.URL+"/api/v1/subscriptions/import", &buf)
 	req.Header.Set("Content-Type", mw.FormDataContentType())
@@ -254,7 +256,7 @@ func TestOPMLImportExport(t *testing.T) {
 		t.Fatal(err)
 	}
 	data, _ := io.ReadAll(res.Body)
-	res.Body.Close()
+	closeBody(t, res.Body)
 	if res.StatusCode != 200 || !bytes.Contains(data, []byte(`"imported":1`)) {
 		t.Fatalf("import: %d %s", res.StatusCode, data)
 	}
@@ -284,7 +286,7 @@ func TestLongPollWakesOnChange(t *testing.T) {
 			done <- 0
 			return
 		}
-		defer res.Body.Close()
+		defer closeBody(t, res.Body)
 		body, _ := io.ReadAll(res.Body)
 		if bytes.Contains(body, []byte(`"type":"folder"`)) {
 			done <- 1

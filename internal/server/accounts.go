@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"regexp"
 	"strings"
 	"time"
@@ -407,6 +408,96 @@ func (s *Server) handleDeleteUser(w http.ResponseWriter, r *http.Request) {
 	}
 	s.audit(r, actor.ID, "user_delete", "user", target, email)
 	noContent(w)
+}
+
+// ---------------------------------------------------------------------------
+// Password reset (one-time token)
+// ---------------------------------------------------------------------------
+
+func (s *Server) resetURL(token string) string {
+	path := "/reset?token=" + url.QueryEscape(token)
+	if base := strings.TrimRight(s.cfg.BaseURL, "/"); base != "" {
+		return base + path
+	}
+	return path
+}
+
+type passwordResetRequest struct {
+	Email string `json:"email"`
+}
+
+// handleRequestPasswordReset always returns 202 so callers cannot probe which
+// addresses exist. A token is only issued for active accounts, and the mailer
+// result never changes the response.
+func (s *Server) handleRequestPasswordReset(w http.ResponseWriter, r *http.Request) {
+	var req passwordResetRequest
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	email := strings.ToLower(strings.TrimSpace(req.Email))
+	if u, err := s.store.UserByEmail(email); err == nil && u.Status == "active" {
+		token, expires, err := s.store.IssuePasswordReset(u.ID, "", store.PasswordResetTTL)
+		if err != nil {
+			slog.Warn("issue password reset", "error", err)
+		} else {
+			if err := s.mailer.SendPasswordReset(r.Context(), u.Email, token, expires); err != nil {
+				slog.Warn("send password reset mail", "error", err)
+			}
+			s.audit(r, "", "password_reset_request", "user", u.ID, "")
+		}
+	}
+	writeJSON(w, http.StatusAccepted, map[string]any{"status": "accepted"})
+}
+
+type passwordResetComplete struct {
+	Token       string `json:"token"`
+	NewPassword string `json:"new_password"`
+}
+
+func (s *Server) handleResetPassword(w http.ResponseWriter, r *http.Request) {
+	var req passwordResetComplete
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	if err := validateNewPassword(req.NewPassword); err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	userID, err := s.store.ResetPasswordWithToken(req.Token, req.NewPassword)
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	s.audit(r, userID, "password_reset_complete", "user", userID, "")
+	noContent(w)
+}
+
+func (s *Server) handleAdminPasswordReset(w http.ResponseWriter, r *http.Request) {
+	actor, ok := s.requireAdmin(w, r)
+	if !ok {
+		return
+	}
+	target := r.PathValue("user_id")
+	u, err := s.store.UserByID(target)
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	token, expires, err := s.store.IssuePasswordReset(target, actor.ID, store.PasswordResetTTL)
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	if err := s.mailer.SendPasswordReset(r.Context(), u.Email, token, expires); err != nil {
+		slog.Warn("send admin password reset mail", "error", err)
+	}
+	s.audit(r, actor.ID, "admin_password_reset", "user", target, "")
+	writeJSON(w, http.StatusCreated, map[string]any{
+		"user_id":    target,
+		"token":      token,
+		"expires_at": expires.UTC(),
+		"reset_url":  s.resetURL(token),
+	})
 }
 
 // ---------------------------------------------------------------------------

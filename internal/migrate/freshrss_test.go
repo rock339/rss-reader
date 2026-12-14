@@ -44,7 +44,7 @@ func TestFreshRSSImportFoldersFeedsAndState(t *testing.T) {
 	if _, err := fdb.Exec(`INSERT INTO entry(id,guid,is_read,is_favorite,id_feed) VALUES(1,'legacy-g1',1,1,10)`); err != nil {
 		t.Fatal(err)
 	}
-	fdb.Close()
+	_ = fdb.Close() // fixture connection; close error cannot affect assertions
 
 	cfg := server.DefaultConfig()
 	cfg.DBPath = filepath.Join(dir, "target.db")
@@ -56,7 +56,7 @@ func TestFreshRSSImportFoldersFeedsAndState(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer app.Close()
+	defer func() { _ = app.Close() }() // test server; close errors are not actionable
 
 	st, err := FreshRSS(context.Background(), app, freshPath, true)
 	if err != nil {

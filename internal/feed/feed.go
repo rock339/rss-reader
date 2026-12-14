@@ -110,7 +110,7 @@ func (f *Fetcher) Fetch(ctx context.Context, src Source) (Result, error) {
 	if err != nil {
 		return Result{}, err
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }() // response body is already consumed; close errors are not actionable
 	if resp.StatusCode == http.StatusNotModified {
 		return Result{NotModified: true, ETag: resp.Header.Get("ETag"), LastModified: resp.Header.Get("Last-Modified")}, nil
 	}

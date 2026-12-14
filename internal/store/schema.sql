@@ -37,7 +37,7 @@ CREATE TABLE schema_migrations (
 ) STRICT;
 
 INSERT INTO schema_migrations(version, applied_at)
-VALUES (5, CAST(strftime('%s', 'now') AS INTEGER));
+VALUES (6, CAST(strftime('%s', 'now') AS INTEGER));
 
 -- ---------------------------------------------------------------------------
 -- Identity and tenancy
@@ -127,6 +127,21 @@ CREATE TABLE audit_log (
 
 CREATE INDEX audit_log_created_idx ON audit_log(created_at DESC, id DESC);
 CREATE INDEX audit_log_actor_idx ON audit_log(actor_id, created_at DESC);
+
+-- One-time password reset tokens. Only the SHA-256 hash is stored; `used_at`
+-- enforces single use and `expires_at` bounds the validity window.
+CREATE TABLE password_resets (
+    id          TEXT PRIMARY KEY,
+    user_id     TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    token_hash  TEXT NOT NULL,
+    created_by  TEXT,
+    expires_at  INTEGER NOT NULL,
+    used_at     INTEGER,
+    created_at  INTEGER NOT NULL
+) STRICT;
+
+CREATE UNIQUE INDEX password_resets_token_uq ON password_resets(token_hash);
+CREATE INDEX password_resets_user_idx ON password_resets(user_id, created_at DESC);
 
 -- ---------------------------------------------------------------------------
 -- Folders and subscriptions

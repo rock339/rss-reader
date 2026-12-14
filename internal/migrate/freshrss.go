@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"html"
+	"io"
 	"strings"
 
 	_ "modernc.org/sqlite"
@@ -28,13 +29,17 @@ type Stats struct {
 // state is applied only when -fetch is enabled and the GUID matches exactly
 // after the feed is ingested. OPML has no read state; use the API/Web importer
 // for folders/feeds only.
+// closeQuietly releases a read-only migration cursor. Close errors cannot
+// change rows that were already scanned, so they are intentionally ignored.
+func closeQuietly(c io.Closer) { _ = c.Close() }
+
 func FreshRSS(ctx context.Context, app *server.Server, path string, fetch bool) (Stats, error) {
 	var st Stats
 	db, err := sql.Open("sqlite", "file:"+path+"?mode=ro")
 	if err != nil {
 		return st, err
 	}
-	defer db.Close()
+	defer closeQuietly(db)
 	u, err := app.Store().UserByEmail(app.AdminEmail())
 	if err != nil {
 		return st, fmt.Errorf("target user: %w", err)
@@ -49,7 +54,7 @@ func FreshRSS(ctx context.Context, app *server.Server, path string, fetch bool) 
 		var oldID int64
 		var name string
 		if err := cats.Scan(&oldID, &name); err != nil {
-			cats.Close()
+			closeQuietly(cats)
 			return st, err
 		}
 		name = strings.TrimSpace(html.UnescapeString(name))
@@ -58,7 +63,7 @@ func FreshRSS(ctx context.Context, app *server.Server, path string, fetch bool) 
 		}
 		f, err := app.Store().CreateFolder(u.ID, name, st.Folders)
 		if err != nil && err != store.ErrExists {
-			cats.Close()
+			closeQuietly(cats)
 			return st, err
 		}
 		if err == nil {
@@ -74,7 +79,7 @@ func FreshRSS(ctx context.Context, app *server.Server, path string, fetch bool) 
 			}
 		}
 	}
-	cats.Close()
+	closeQuietly(cats)
 
 	feeds, err := db.Query(`SELECT id,url,name,category FROM feed`)
 	if err != nil {
@@ -90,7 +95,7 @@ func FreshRSS(ctx context.Context, app *server.Server, path string, fetch bool) 
 		var id, category int64
 		var url, name string
 		if err := feeds.Scan(&id, &url, &name, &category); err != nil {
-			feeds.Close()
+			closeQuietly(feeds)
 			return st, err
 		}
 		url = html.UnescapeString(strings.TrimSpace(url))
@@ -104,7 +109,7 @@ func FreshRSS(ctx context.Context, app *server.Server, path string, fetch bool) 
 		}
 		sub, err := app.Store().CreateSubscription(u.ID, store.CreateSubscriptionParams{URL: url, FolderID: folder, Title: name})
 		if err != nil && err != store.ErrExists {
-			feeds.Close()
+			closeQuietly(feeds)
 			return st, fmt.Errorf("subscribe %s: %w", url, err)
 		}
 		sourceID := ""
@@ -122,7 +127,7 @@ func FreshRSS(ctx context.Context, app *server.Server, path string, fetch bool) 
 		}
 		list = append(list, oldFeed{id: id, url: url, sourceID: sourceID})
 	}
-	feeds.Close()
+	closeQuietly(feeds)
 
 	for _, f := range list {
 		if f.sourceID == "" {
@@ -147,7 +152,7 @@ func FreshRSS(ctx context.Context, app *server.Server, path string, fetch bool) 
 			var guid string
 			var read, fav int
 			if err := rows.Scan(&guid, &read, &fav); err != nil {
-				rows.Close()
+				closeQuietly(rows)
 				return st, err
 			}
 			guid = html.UnescapeString(strings.TrimSpace(guid))
@@ -179,7 +184,7 @@ func FreshRSS(ctx context.Context, app *server.Server, path string, fetch bool) 
 				st.Starred++
 			}
 		}
-		rows.Close()
+		closeQuietly(rows)
 	}
 	return st, nil
 }

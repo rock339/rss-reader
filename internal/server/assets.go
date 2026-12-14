@@ -44,7 +44,7 @@ func (s *Server) handleAsset(w http.ResponseWriter, r *http.Request) {
 		writeProblem(w, r, http.StatusNotFound, "not_found", "asset not found", nil)
 		return
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }() // ServeContent owns the read; a close error cannot change the response
 	info, err := f.Stat()
 	if err != nil {
 		s.fail(w, r, err)
@@ -71,7 +71,7 @@ func (s *Server) materializeAsset(ctx context.Context, rec store.AssetRecord) (s
 	if err != nil {
 		return rec, err
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }() // body is copied to the asset store; close errors are not actionable
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return rec, fmt.Errorf("image HTTP %d", resp.StatusCode)
 	}

@@ -168,3 +168,12 @@ struct TokenRequest: Codable {
 struct SubscriptionCreate: Codable {
     let url: String
 }
+
+struct PasswordResetRequest: Codable {
+    let email: String
+}
+
+struct PasswordResetComplete: Codable {
+    let token: String
+    let newPassword: String
+}

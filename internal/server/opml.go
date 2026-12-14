@@ -45,7 +45,7 @@ func (s *Server) handleImportOPML(w http.ResponseWriter, r *http.Request) {
 		writeProblem(w, r, http.StatusBadRequest, "invalid_request", "file field is required", nil)
 		return
 	}
-	defer file.Close()
+	defer func() { _ = file.Close() }() // multipart part is fully buffered above
 	body, err := io.ReadAll(io.LimitReader(file, 5<<20))
 	if err != nil {
 		writeProblem(w, r, http.StatusBadRequest, "invalid_request", "cannot read OPML", nil)

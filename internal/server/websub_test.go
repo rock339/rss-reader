@@ -85,7 +85,7 @@ func TestWebSubSubscribeVerifyAndPush(t *testing.T) {
 	}
 	body := new(bytes.Buffer)
 	_, _ = body.ReadFrom(res.Body)
-	res.Body.Close()
+	closeBody(t, res.Body)
 	if res.StatusCode != 200 || body.String() != challenge {
 		t.Fatalf("verify: %d %q", res.StatusCode, body.String())
 	}
@@ -113,7 +113,7 @@ func TestWebSubSubscribeVerifyAndPush(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	pres.Body.Close()
+	closeBody(t, pres.Body)
 	if pres.StatusCode != http.StatusNoContent {
 		t.Fatalf("push status %d", pres.StatusCode)
 	}
@@ -128,7 +128,7 @@ func TestWebSubSubscribeVerifyAndPush(t *testing.T) {
 	req.Header.Set("X-Hub-Signature", "sha256="+sig)
 	req.Header.Set("Link", "<"+site.URL+"/feed.xml>; rel=\"self\"")
 	pres, _ = http.DefaultClient.Do(req)
-	pres.Body.Close()
+	closeBody(t, pres.Body)
 	page, _ = app.store.ListArticles(store.ArticleFilter{UserID: app.admin.ID, Limit: 10})
 	if len(page.Items) != 2 {
 		t.Fatalf("duplicate changed articles: %d", len(page.Items))

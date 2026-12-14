@@ -75,6 +75,12 @@ function setupFetch(options = {}) {
       state.currentUser = MEMBER
       return json({ user: MEMBER }, 201)
     }
+    if (pathname === '/auth/password-reset/request' && method === 'POST') {
+      return json({ status: 'accepted' }, 202)
+    }
+    if (pathname === '/auth/password-reset' && method === 'POST') {
+      return empty()
+    }
     if (pathname === '/auth/login' && method === 'POST') {
       state.currentUser = state.needsSetup ? ADMIN : ADMIN
       return json({ user: ADMIN })
@@ -127,6 +133,15 @@ function setupFetch(options = {}) {
       const body = JSON.parse(init.body)
       state.users = state.users.map(u => (u.id === id ? { ...u, ...body } : u))
       return json(state.users.find(u => u.id === id))
+    }
+    if (pathname.startsWith('/admin/users/') && method === 'POST' && pathname.endsWith('/password-reset')) {
+      const id = pathname.split('/')[3]
+      return json({
+        user_id: id,
+        token: 'reset-token-1',
+        expires_at: '2026-12-15T03:00:00Z',
+        reset_url: '/reset?token=reset-token-1'
+      }, 201)
     }
     if (pathname.startsWith('/admin/users/') && method === 'DELETE') {
       const id = pathname.split('/').pop()
@@ -267,6 +282,45 @@ describe('账户页', () => {
   })
 })
 
+describe('密码找回', () => {
+  it('登录页可请求重置链接且响应不泄露账号是否存在', async () => {
+    const state = setupFetch()
+    await mountApp()
+
+    const forgot = wrapper.findAll('button').find(b => b.text() === '忘记密码')
+    expect(forgot).toBeTruthy()
+    await forgot.trigger('click')
+    await flushPromises()
+
+    await wrapper.find('.login-card input[type="email"]').setValue('member@example.com')
+    await wrapper.find('.login-card').trigger('submit')
+    await flushPromises()
+
+    const request = state.calls.find(c => c.pathname === '/auth/password-reset/request')
+    expect(request.body.email).toBe('member@example.com')
+    expect(wrapper.text()).toContain('如果该邮箱存在')
+  })
+
+  it('带 token 打开展示设置新密码并提交', async () => {
+    const state = setupFetch()
+    window.history.replaceState({}, '', '/?token=reset-token-1')
+    await mountApp()
+
+    expect(wrapper.text()).toContain('设置新密码')
+    const inputs = wrapper.findAll('.login-card input[type="password"]')
+    await inputs[0].setValue('brandnew12345')
+    await inputs[1].setValue('brandnew12345')
+    await wrapper.find('.login-card').trigger('submit')
+    await flushPromises()
+
+    const reset = state.calls.find(c => c.pathname === '/auth/password-reset')
+    expect(reset.body.token).toBe('reset-token-1')
+    expect(reset.body.new_password).toBe('brandnew12345')
+    expect(wrapper.text()).toContain('密码已更新')
+    window.history.replaceState({}, '', '/')
+  })
+})
+
 describe('管理后台', () => {
   async function openAdmin(state) {
     state.currentUser = ADMIN
@@ -297,6 +351,21 @@ describe('管理后台', () => {
     await disable.trigger('click')
     await flushPromises()
     expect(state.calls.some(c => c.method === 'PATCH' && c.pathname.startsWith('/admin/users/'))).toBe(true)
+  })
+
+  it('管理员可为用户生成一次性重置链接', async () => {
+    const state = setupFetch()
+    await openAdmin(state)
+
+    const memberRow = wrapper.findAll('.table tbody tr').find(r => r.text().includes('member@example.com'))
+    const reset = memberRow.findAll('button').find(b => b.text() === '重置密码')
+    expect(reset).toBeTruthy()
+    await reset.trigger('click')
+    await flushPromises()
+
+    expect(state.calls.some(c => c.method === 'POST' && c.pathname.endsWith('/password-reset'))).toBe(true)
+    expect(wrapper.text()).toContain('一次性重置链接')
+    expect(wrapper.find('.panel input[readonly]').element.value).toContain('reset-token-1')
   })
 
   it('创建设置与审计页面可加载', async () => {

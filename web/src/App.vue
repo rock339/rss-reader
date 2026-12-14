@@ -9,6 +9,8 @@ import {
 } from './outbox.js'
 import SetupView from './views/SetupView.vue'
 import RegisterView from './views/RegisterView.vue'
+import ForgotPasswordView from './views/ForgotPasswordView.vue'
+import ResetPasswordView from './views/ResetPasswordView.vue'
 import AccountView from './views/AccountView.vue'
 import AdminView from './views/AdminView.vue'
 
@@ -38,6 +40,7 @@ const siteName = ref('RSS Reader')
 const allowRegistration = ref(false)
 const view = ref('articles')
 const authMode = ref('login')
+const resetToken = ref('')
 const cacheKey = 'rss-reader-articles-v1'
 const userKey = 'rss-reader-user-v1'
 const detailKey = 'rss-reader-details-v1'
@@ -153,6 +156,15 @@ async function login() {
   } finally {
     busy.value = false
   }
+}
+
+function clearResetToken() {
+  resetToken.value = ''
+  try {
+    const url = new URL(window.location.href)
+    url.searchParams.delete('token')
+    window.history.replaceState({}, '', url.pathname + url.search + url.hash)
+  } catch { /* history unavailable */ }
 }
 
 async function loadMeta() {
@@ -406,6 +418,14 @@ onMounted(async () => {
   window.addEventListener('online', () => { offline.value = false; flushOutbox() })
   window.addEventListener('offline', () => { offline.value = true })
   window.setInterval(() => { if (outboxQueue.value.length) flushOutbox() }, 10000)
+  try {
+    const token = new URLSearchParams(window.location.search).get('token')
+    if (token) resetToken.value = token
+  } catch { /* no URL access */ }
+  if (resetToken.value) {
+    loading.value = false
+    return
+  }
   await loadMeta()
   if (needsSetup.value) {
     loading.value = false
@@ -427,6 +447,18 @@ onMounted(async () => {
 
 <template>
   <SetupView v-if="needsSetup" :api="api" :site-name="siteName" @done="onAuthenticated" />
+  <ResetPasswordView
+    v-else-if="resetToken"
+    :api="api"
+    :token="resetToken"
+    @done="clearResetToken"
+  />
+  <ForgotPasswordView
+    v-else-if="!user && authMode === 'forgot'"
+    :api="api"
+    :site-name="siteName"
+    @back="authMode = 'login'"
+  />
   <RegisterView
     v-else-if="!user && authMode === 'register'"
     :api="api"
@@ -441,6 +473,7 @@ onMounted(async () => {
       <label>邮箱<input v-model="email" type="email" autocomplete="username" placeholder="admin@example.com" required /></label>
       <label>密码<input v-model="password" type="password" autocomplete="current-password" required /></label>
       <button :disabled="busy">{{ busy ? '登录中…' : '登录' }}</button>
+      <button type="button" class="ghost" @click="authMode = 'forgot'">忘记密码</button>
       <button v-if="allowRegistration" type="button" class="ghost" @click="authMode = 'register'">创建账户</button>
       <p v-if="error" class="error">{{ error }}</p>
     </form>

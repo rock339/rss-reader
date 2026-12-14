@@ -196,7 +196,7 @@ func (s *Store) ListSubscriptions(userID string) ([]Subscription, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer closeRows(rows)
 	out := make([]Subscription, 0)
 	for rows.Next() {
 		sub, err := scanSubscription(rows)
@@ -356,7 +356,7 @@ func (s *Store) DueSources(now time.Time, limit int) ([]Source, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer closeRows(rows)
 	out := make([]Source, 0, limit)
 	for rows.Next() {
 		var x Source
@@ -391,7 +391,7 @@ func (s *Store) ActiveSubscribers(sourceID string) ([]Subscriber, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer closeRows(rows)
 	var out []Subscriber
 	for rows.Next() {
 		var x Subscriber

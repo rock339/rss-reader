@@ -59,6 +59,33 @@ actor APIClient {
         try await send(path: "/me")
     }
 
+    // MARK: - Account recovery
+
+    /// Requests a reset link. The server always answers 202 so callers cannot
+    /// probe which addresses exist.
+    func requestPasswordReset(email: String) async throws {
+        let body = try encoder.encode(PasswordResetRequest(email: email))
+        let (data, status) = try await raw(path: "/auth/password-reset/request", method: "POST", body: body, authenticated: false)
+        try ensureSuccess(data, status)
+    }
+
+    func resetPassword(token: String, newPassword: String) async throws {
+        let body = try encoder.encode(PasswordResetComplete(token: token, newPassword: newPassword))
+        let (data, status) = try await raw(path: "/auth/password-reset", method: "POST", body: body, authenticated: false)
+        try ensureSuccess(data, status)
+    }
+
+    func logout() async throws {
+        let (data, status) = try await raw(path: "/auth/logout", method: "POST", body: Data("{}".utf8))
+        try ensureSuccess(data, status)
+    }
+
+    /// Admin-only; used by compatibility tests for the 403 permission contract.
+    func adminUsers(limit: Int = 50) async throws -> [User] {
+        let response: ItemsResponse<User> = try await send(path: "/admin/users", query: ["limit": String(limit)])
+        return response.items
+    }
+
     func revokeToken(tokenId: String) async throws {
         _ = try await raw(path: "/auth/tokens/\(tokenId)", method: "DELETE")
     }
@@ -259,8 +286,13 @@ actor APIClient {
         return try decoder.decode(T.self, from: data)
     }
 
-    private func problem(from data: Data, status: Int) -> APIError {
-        if let decoded = try? decoder.decode(Problem.self, from: data) {
+    private func ensureSuccess(_ data: Data, _ status: Int) throws {
+        if !(200..<300).contains(status) {
+            throw problem(from: data, status: status)
+        }
+    }
+
+    private func problem(from data: Data, status: Int) -> APIError {        if let decoded = try? decoder.decode(Problem.self, from: data) {
             return APIError(
                 status: status,
                 code: decoded.code ?? "http_\(status)",

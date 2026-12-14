@@ -78,7 +78,7 @@ func TestMultiUserIsolation(t *testing.T) {
 		Token string `json:"token"`
 	}
 	_ = json.NewDecoder(bres.Body).Decode(&bt)
-	bres.Body.Close()
+	closeBody(t, bres.Body)
 	if bt.Token == "" {
 		t.Fatal("B token empty")
 	}

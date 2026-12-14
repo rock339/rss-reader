@@ -43,7 +43,8 @@
 
 - 首次启动无内置密码：`/setup` 向导创建第一个管理员；也可用 `RSS_ADMIN_PASSWORD` 预置。
 - 自助注册（默认关闭，管理员在设置中开启）、登录/登出、改密（吊销其他会话与设备令牌）、会话列表与吊销、账户停用与软删除。
-- 管理后台：用户管理（分页/搜索/角色/状态/删除，最后一个管理员受保护）、系统设置（站点名、注册开关）、操作审计与登录审计（分页）。
+- 密码找回：管理员签发一次性令牌，或用户凭邮箱自助申请；30 分钟过期、单次使用、重新签发即作废旧令牌；默认 Mailer 写服务端日志，可替换为自定义发送器。
+- 管理后台：用户管理（分页/搜索/角色/状态/删除、签发一次性重置令牌，最后一个管理员受保护）、系统设置（站点名、注册开关）、操作审计与登录审计（分页）。
 - bcrypt 密码；session cookie（HttpOnly / SameSite=Strict / 写请求 Origin 校验）；设备 Bearer token 只存 SHA-256，可撤销；停用/删除用户立即失效全部凭据。
 - API 与登录分别令牌桶限流；登录成功/失败写 `auth_audit`（IP 只存哈希），管理操作写 `audit_log`。
 - SSRF 防护（仅 http/https、拒绝私有与回环地址、重定向逐跳校验）；CSP/HSTS/Referrer-Policy/Permissions-Policy/COOP/CORP/nosniff。
@@ -400,15 +401,15 @@ GNU General Public License v3.0，全文见 [LICENSE](LICENSE)。
 
 | 项 | 命令 | 结果 |
 |---|---|---|
-| Go 单测 | `go test ./...` | 51 个测试函数通过（feed / store / server / migrate；含 API 契约 4、账户/管理 9、store 生命周期与清理 3） |
+| Go 单测 | `go test ./...` | 54 个测试函数通过（feed / store / server / migrate；含 API 契约、账户/管理、密码找回、store 生命周期） |
 | 静态检查 | `go vet ./...` | 无输出 |
-| Web 测试 | `cd web && npm test` | outbox 8/8 + Vitest 流程 14/14 通过 |
+| Web 测试 | `cd web && npm test` | outbox 8/8 + Vitest 流程 17/17 通过 |
 | Web 构建 | `npm run build` | 成功（产物到 `internal/server/dist`） |
 | Android 构建 | `./gradlew assembleDebug` | 成功（`app-debug.apk`，18 MB） |
-| Android 单测 | `./gradlew testDebugUnitTest` | 17/17 通过 |
+| Android 单测 | `./gradlew testDebugUnitTest` | 24/24 通过（含账户兼容 7） |
 | Android UI 测试 | `./gradlew assembleDebugAndroidTest` | 编译通过；**未执行**（无 `/dev/kvm`，无模拟器） |
-| iOS | `swiftc -parse` 全部源文件 | 21/21 语法通过；**未编译**（无 Xcode/macOS） |
-| golangci-lint | `golangci-lint run`（v2.16.0，默认规则集） | **35 issues**：errcheck 32、staticcheck 3（未修复，见下） |
+| iOS | `swiftc -parse` 全部源文件 | 23/23 语法通过；**未编译**（无 Xcode/macOS） |
+| golangci-lint | `golangci-lint run`（v2.16.0，默认规则集） | **0 issues**（基线已清零，未用 nolint/关闭规则） |
 | race 检测 | `CGO_ENABLED=1 go test -race ./...` | **未执行**：环境无 gcc/CGO |
 | 性能门槛 | `RUN_PERF=1` 三项 | 通过（数字见上节） |
 

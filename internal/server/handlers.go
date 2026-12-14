@@ -43,6 +43,7 @@ func (s *Server) handleMeta(w http.ResponseWriter, r *http.Request) {
 			"search":         true,
 			"registration":   settings.AllowRegistration,
 			"admin_console":  true,
+			"password_reset": true,
 		},
 		"limits": map[string]int{
 			"max_batch_state":       200,

@@ -39,7 +39,7 @@ clients/
 │   │   ├── data/            ApiClient、DTO、SessionStore、Outbox、SyncEngine、SyncRepository、图片缓存
 │   │   ├── data/db/         Room：articles/bodies/subscriptions/folders/pending_ops/sync_meta/staging
 │   │   └── ui/              Login、列表、详情、订阅、主题 tokens、ViewModel
-│   ├── app/src/test/        JVM 单测：Outbox 9 例、SyncEngine 8 例
+│   ├── app/src/test/        JVM 单测：Outbox 9、SyncEngine 8、AccountApi 7（MockWebServer）
 │   └── app/src/androidTest/ Compose UI 测试：登录 3 例、列表 4 例
 └── ios/                     SwiftUI + URLSession + Keychain
     ├── RssReader.xcodeproj  Xcode 16 工程（objectVersion 77，同步文件夹分组）+ 共享 scheme
@@ -89,13 +89,14 @@ echo "sdk.dir=$ANDROID_HOME" > local.properties     # 或只用环境变量，lo
 |---|---|---|
 | Kotlin 编译 | `./gradlew compileDebugKotlin` | 通过 |
 | Debug APK | `./gradlew assembleDebug` | **成功**，`app/build/outputs/apk/debug/app-debug.apk`（18 MB） |
-| JVM 单测 | `./gradlew testDebugUnitTest` | **17/17 通过**（OutboxTest 9、SyncEngineTest 8） |
+| JVM 单测 | `./gradlew testDebugUnitTest` | **24/24 通过**（OutboxTest 9、SyncEngineTest 8、AccountApiTest 7） |
 | Compose UI 测试编译 | `./gradlew assembleDebugAndroidTest` | **编译通过**，产物 `app-debug-androidTest.apk` |
 | Compose UI 测试执行 | `./gradlew connectedDebugAndroidTest` | **未执行**：本机无 `/dev/kvm`，无法启动模拟器；需真机或带 KVM 的 CI |
 
 ### Android 实现要点
 
 - **认证**：`SessionStore` 用 `EncryptedSharedPreferences`（MasterKey AES-256-GCM）保存 base URL、邮箱、设备令牌与 token id；令牌由 `POST /auth/tokens` 签发，可单独撤销。
+- **账户状态兼容**：服务端用 401 `unauthorized` 表示会话/令牌失效、停用或删除；`AuthPolicy` 统一判定并清除本地凭据，403 只提示无权限、不清凭据。密码重置端点（自助申请/令牌重置）已接入客户端，`reset_token_invalid`(410) 与 `reset_token_used`(409) 有独立提示。
 - **离线缓存**：Room 存文章元数据、正文、订阅、文件夹、outbox、同步游标。bootstrap 分页先写 `staging_articles`，最后一页在单事务内切换，避免半套快照。
 - **增量同步**：`since_seq` 与变更在同一事务内推进；`article/delete` 墓碑删除本地行；`article_state` 在无本地待同步操作时采用服务端值；`bulk_article_state` 按 folder/subscription 批量置已读；`410` 自动重新 bootstrap。
 - **outbox**：与服务端 `mutation_id` + `Idempotency-Key` 对齐；同文章未发送意图合并；400/404/410/422 与非幂等冲突（409 `idempotency_key_reused`）丢弃；网络/5xx 指数退避（1s→300s 封顶）并停止，保证顺序；401 停止并提示重新登录，不清本地文章。
@@ -140,9 +141,9 @@ xcodebuild -project RssReader.xcodeproj -scheme RssReader \
 | 后端 API（httptest） | 认证失败 6 例、限流 429、同步游标/墓碑/重置、跨用户隔离 | **执行通过**（见根 README 汇总） |
 | Web 组件（Vitest + @vue/test-utils + jsdom） | 登录成功/失败、订阅新增、打开即已读、搜索、离线 outbox 补传 | **6/6 通过** |
 | Web outbox（Node test） | 队列合并/退避/重放 | 8/8 通过 |
-| Android JVM | Outbox 9、SyncEngine 8 | **17/17 通过** |
+| Android JVM | Outbox 9、SyncEngine 8、账户兼容 7 | **24/24 通过** |
 | Android Compose UI | 登录 3、列表/收藏/离线空态 4 | **编译通过，未执行**（无 KVM/模拟器） |
-| iOS XCTest | Outbox 9、SyncEngine 7、APIClient 6 | **未执行**（无 Xcode）；`swiftc -parse` 21 文件通过 |
+| iOS XCTest | Outbox 9、SyncEngine 7、APIClient 6、账户兼容 6 | **未执行**（无 Xcode）；`swiftc -parse` 23 文件通过 |
 
 ## 已知缺口
 

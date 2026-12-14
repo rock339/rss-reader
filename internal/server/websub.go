@@ -138,7 +138,7 @@ func (s *Server) sendWebSub(ctx context.Context, hubURL, topic, secret string) e
 	if err != nil {
 		return err
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }() // body is unused; close errors are not actionable
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return fmt.Errorf("hub subscribe HTTP %d", resp.StatusCode)
 	}
@@ -162,7 +162,8 @@ func (s *Server) handleWebSubVerify(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "missing topic or challenge", http.StatusBadRequest)
 		return
 	}
-	if mode == "subscribe" {
+	switch mode {
+	case "subscribe":
 		if _, err := s.store.WebSubByTopic(topic); err != nil {
 			http.Error(w, "unknown topic", http.StatusGone)
 			return
@@ -175,7 +176,7 @@ func (s *Server) handleWebSubVerify(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "activate failed", http.StatusInternalServerError)
 			return
 		}
-	} else if mode == "unsubscribe" {
+	case "unsubscribe":
 		_ = s.store.MarkWebSubStatus(topic, "expired")
 	}
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")

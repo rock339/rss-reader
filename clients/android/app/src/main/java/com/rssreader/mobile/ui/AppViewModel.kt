@@ -5,6 +5,7 @@ import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.rssreader.mobile.RssApplication
 import com.rssreader.mobile.data.ApiException
+import com.rssreader.mobile.data.AuthPolicy
 import com.rssreader.mobile.data.SessionStore
 import com.rssreader.mobile.data.db.ArticleEntity
 import com.rssreader.mobile.data.db.FolderEntity
@@ -107,10 +108,10 @@ class AppViewModel(private val app: RssApplication) : ViewModel() {
                 _state.update { it.copy(offline = false) }
                 reloadLocal()
             } catch (e: ApiException) {
-                if (e.status == 401) {
+                if (AuthPolicy.shouldClearCredentials(e.status, e.code)) {
                     session.clearToken()
                     api.updateSession(api.baseUrl, null)
-                    _state.update { it.copy(loggedIn = false, error = "登录已失效，请重新登录") }
+                    _state.update { it.copy(loggedIn = false, error = AuthPolicy.message(e.status, e.code, e.message)) }
                 } else {
                     _state.update { it.copy(offline = true, error = humanError(e)) }
                 }

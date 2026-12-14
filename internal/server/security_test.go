@@ -18,7 +18,11 @@ func TestRateLimitReturns429(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer app.Close()
+	defer func() {
+		if err := app.Close(); err != nil {
+			t.Errorf("close app: %v", err)
+		}
+	}()
 	ts := httptest.NewServer(app.Handler())
 	defer ts.Close()
 
@@ -27,7 +31,7 @@ func TestRateLimitReturns429(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		res.Body.Close()
+		closeBody(t, res.Body)
 		if i == 0 && res.StatusCode != 200 {
 			t.Fatalf("first request: %d", res.StatusCode)
 		}

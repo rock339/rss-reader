@@ -99,7 +99,7 @@ func BenchmarkListArticlesOffsetBaseline(b *testing.B) {
 			}
 			count++
 		}
-		rows.Close()
+		_ = rows.Close() // benchmark-only cursor
 		if count != 50 {
 			b.Fatalf("offset rows=%d", count)
 		}

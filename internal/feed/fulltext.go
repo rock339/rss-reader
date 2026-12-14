@@ -38,7 +38,7 @@ func (f *Fetcher) FetchPage(ctx context.Context, rawURL string) ([]byte, string,
 	if err != nil {
 		return nil, "", err
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }() // response body is already consumed; close errors are not actionable
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return nil, "", &HTTPError{Status: resp.StatusCode, RetryAfter: parseRetryAfter(resp.Header.Get("Retry-After"))}
 	}

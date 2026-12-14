@@ -39,7 +39,7 @@ func doJSON(t *testing.T, client *http.Client, ts *httptest.Server, method, path
 		t.Fatal(err)
 	}
 	data, _ := io.ReadAll(res.Body)
-	_ = res.Body.Close()
+	closeBody(t, res.Body)
 	return res, data
 }
 
@@ -346,7 +346,7 @@ func TestSelfDisableAndDelete(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_ = res.Body.Close()
+	closeBody(t, res.Body)
 	if res.StatusCode != http.StatusUnauthorized {
 		t.Fatalf("disabled user login: %d", res.StatusCode)
 	}

@@ -55,6 +55,31 @@ POST /api/v1/auth/tokens     {"email": "...", "password": "...", "name": "androi
 {"token": "rss_…", "token_id": "…", "expires_at": "2027-06-13T10:00:00Z", "scopes": ["read", "write"]}
 ```
 
+### 密码找回（一次性 token）
+
+管理员可以直接为用户签发重置令牌；用户也可以用邮箱自助申请。令牌只存哈希、30 分钟过期、只能使用一次；重新签发会让旧令牌立即失效。使用成功后该用户的所有会话与设备令牌都会被吊销。
+
+```http
+# 用户自助申请（无论邮箱是否存在都返回 202）
+POST /api/v1/auth/password-reset/request
+{"email": "member@example.com"}
+→ 202 {"status": "accepted"}
+
+# 管理员签发（返回一次性 token，便于当面/离线交付）
+POST /api/v1/admin/users/{id}/password-reset
+→ 201 {"user_id": "…", "token": "…", "expires_at": "…", "reset_url": "/reset?token=…"}
+
+# 使用令牌设置新密码
+POST /api/v1/auth/password-reset
+{"token": "…", "new_password": "至少 8 位"}
+→ 204
+```
+
+- 自助申请不区分邮箱是否存在，也不区分账号是否停用，避免账号枚举
+- 默认 Mailer 把重置链接写入服务端日志（`password reset link issued`）；可替换为自定义 `server.Mailer` 接 SMTP/Webhook
+- 错误：令牌无效/过期 `410 reset_token_invalid`；重复使用 `409 reset_token_used`
+- 管理操作与完成重置都会写入操作审计（`admin_password_reset`、`password_reset_request`、`password_reset_complete`）
+
 ## 2. 统一错误
 
 ```json
@@ -82,6 +107,8 @@ POST /api/v1/auth/tokens     {"email": "...", "password": "...", "name": "androi
 | `setup_required` | 409 | 尚未完成初始化 |
 | `self_action_forbidden` | 409 | 管理接口不允许对自己执行该操作 |
 | `last_admin_protected` | 409 | 必须保留至少一个启用状态的管理员 |
+| `reset_token_used` | 409 | 重置令牌已被使用 |
+| `reset_token_invalid` | 410 | 重置令牌无效或过期 |
 | `cursor_ahead` | 409 | `since_seq` 超过服务端序列 |
 | `sync_reset_required` | 410 | 游标早于保留窗口，需重新 bootstrap |
 | `snapshot_expired` | 410 | bootstrap 快照过期 |
@@ -206,6 +233,7 @@ GET /api/v1/sync/status
 | POST | `/admin/users` | `{"email","password","role":"user|admin"}` 创建 |
 | PATCH | `/admin/users/{id}` | `{"role?","status?","quota_bytes?"}`；不能改自己的角色/状态 |
 | DELETE | `/admin/users/{id}` | 软删除并吊销全部凭据；不能删除自己 |
+| POST | `/admin/users/{id}/password-reset` | 签发一次性重置令牌（30 分钟、单次使用） |
 | GET | `/admin/settings` | `{"site_name","allow_registration"}` |
 | PATCH | `/admin/settings` | 同上，字段可选 |
 | GET | `/admin/audit-log` | 管理/账户操作审计，分页 |
@@ -267,6 +295,12 @@ curl -sS -X PATCH "$BASE/articles/<id>/state" -H "Authorization: Bearer $TOKEN" 
 
 # 管理：用户列表
 curl -sS "$BASE/admin/users?limit=20" -H "Authorization: Bearer $TOKEN"
+
+# 密码找回：管理员签发 → 用户设置新密码
+RESET=$(curl -sS -X POST "$BASE/admin/users/<user-id>/password-reset" \
+  -H "Authorization: Bearer $TOKEN" | python3 -c 'import sys,json;print(json.load(sys.stdin)["token"])')
+curl -sS -X POST "$BASE/auth/password-reset" -H 'Content-Type: application/json' \
+  -d "{\"token\":\"$RESET\",\"new_password\":\"newpassword12345\"}"
 ```
 
 ## 8. 兼容与版本

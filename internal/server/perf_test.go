@@ -75,7 +75,7 @@ func TestAPILatency100k(t *testing.T) {
 			t.Fatal(err)
 		}
 		_, _ = io.Copy(io.Discard, res.Body)
-		res.Body.Close()
+		closeBody(t, res.Body)
 		if res.StatusCode != 200 {
 			t.Fatalf("status %d", res.StatusCode)
 		}
@@ -109,7 +109,7 @@ func TestAPILatency100k(t *testing.T) {
 			t.Fatal(err)
 		}
 		_, _ = io.Copy(io.Discard, res.Body)
-		res.Body.Close()
+		closeBody(t, res.Body)
 		if res.StatusCode != 200 {
 			t.Fatalf("search status %d", res.StatusCode)
 		}

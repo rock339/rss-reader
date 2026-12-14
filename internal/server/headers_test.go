@@ -11,7 +11,7 @@ func TestSecurityHeaders(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	res.Body.Close()
+	closeBody(t, res.Body)
 	for _, h := range []string{"Content-Security-Policy", "X-Content-Type-Options", "Referrer-Policy", "X-Frame-Options", "Permissions-Policy", "Cross-Origin-Opener-Policy"} {
 		if res.Header.Get(h) == "" {
 			t.Fatalf("missing %s", h)
@@ -27,7 +27,7 @@ func TestSecurityHeaders(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ar.Body.Close()
+	closeBody(t, ar.Body)
 	if ar.Header.Get("Strict-Transport-Security") == "" {
 		t.Fatal("missing HSTS for forwarded https")
 	}

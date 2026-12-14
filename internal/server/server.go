@@ -38,6 +38,7 @@ type Config struct {
 	LoginRateLimitPerMinute int
 	LoginRateLimitBurst     int
 	AllowedOrigins          []string
+	Mailer                  Mailer
 }
 
 func DefaultConfig() Config {
@@ -68,6 +69,7 @@ type Server struct {
 	secretBox    *SecretBox
 	apiLimiter   *rateLimiter
 	loginLimiter *rateLimiter
+	mailer       Mailer
 	admin        store.User
 	sourceMu     sync.Map
 	waitMu       sync.Mutex
@@ -108,6 +110,9 @@ func New(cfg Config) (*Server, error) {
 		_ = st.Close()
 		return nil, fmt.Errorf("WebSub requires a 32-byte secret key")
 	}
+	if cfg.Mailer == nil {
+		cfg.Mailer = NewLogMailer()
+	}
 	s := &Server{
 		cfg:          cfg,
 		store:        st,
@@ -117,6 +122,7 @@ func New(cfg Config) (*Server, error) {
 		secretBox:    box,
 		apiLimiter:   newRateLimiter(cfg.RateLimitPerMinute, cfg.RateLimitBurst),
 		loginLimiter: newRateLimiter(cfg.LoginRateLimitPerMinute, cfg.LoginRateLimitBurst),
+		mailer:       cfg.Mailer,
 		admin:        admin,
 		waiters:      make(map[string]int),
 	}
@@ -143,6 +149,8 @@ func (s *Server) routes() {
 	mux.HandleFunc("POST /api/v1/setup", s.handleSetup)
 	mux.HandleFunc("POST /api/v1/auth/login", s.handleLogin)
 	mux.HandleFunc("POST /api/v1/auth/register", s.handleRegister)
+	mux.HandleFunc("POST /api/v1/auth/password-reset/request", s.handleRequestPasswordReset)
+	mux.HandleFunc("POST /api/v1/auth/password-reset", s.handleResetPassword)
 	mux.HandleFunc("POST /api/v1/auth/logout", s.auth(s.handleLogout))
 	mux.HandleFunc("POST /api/v1/auth/tokens", s.handleCreateToken)
 	mux.HandleFunc("DELETE /api/v1/auth/tokens/{token_id}", s.auth(s.handleRevokeToken))
@@ -160,6 +168,7 @@ func (s *Server) routes() {
 	mux.HandleFunc("POST /api/v1/admin/users", s.auth(s.handleCreateUser))
 	mux.HandleFunc("PATCH /api/v1/admin/users/{user_id}", s.auth(s.handleUpdateUser))
 	mux.HandleFunc("DELETE /api/v1/admin/users/{user_id}", s.auth(s.handleDeleteUser))
+	mux.HandleFunc("POST /api/v1/admin/users/{user_id}/password-reset", s.auth(s.handleAdminPasswordReset))
 	mux.HandleFunc("GET /api/v1/admin/settings", s.auth(s.handleGetSettings))
 	mux.HandleFunc("PATCH /api/v1/admin/settings", s.auth(s.handleUpdateSettings))
 
@@ -454,6 +463,10 @@ func (s *Server) fail(w http.ResponseWriter, r *http.Request, err error) {
 		writeProblem(w, r, http.StatusConflict, "last_admin_protected", "at least one active admin must remain", nil)
 	case errors.Is(err, store.ErrPasswordMismatch):
 		writeProblem(w, r, http.StatusForbidden, "invalid_password", "current password is incorrect", nil)
+	case errors.Is(err, store.ErrResetTokenExpired):
+		writeProblem(w, r, http.StatusGone, "reset_token_invalid", "reset token is invalid or expired", nil)
+	case errors.Is(err, store.ErrResetTokenUsed):
+		writeProblem(w, r, http.StatusConflict, "reset_token_used", "reset token has already been used", nil)
 	case errors.Is(err, store.ErrSyncReset):
 		writeProblem(w, r, http.StatusGone, "sync_reset_required", "cursor is older than the retention window", nil)
 	case errors.Is(err, store.ErrInvalid):
@@ -479,7 +492,7 @@ func (s *Server) fail(w http.ResponseWriter, r *http.Request, err error) {
 }
 
 func decodeJSON(w http.ResponseWriter, r *http.Request, dst any) bool {
-	defer r.Body.Close()
+	defer func() { _ = r.Body.Close() }() // request body is fully decoded; close errors are not actionable
 	dec := json.NewDecoder(io.LimitReader(r.Body, 1<<20))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(dst); err != nil {

@@ -20,6 +20,8 @@ const newUser = ref({ email: '', password: '', role: 'user' })
 
 const settings = ref({ site_name: '', allow_registration: false })
 const settingsBusy = ref(false)
+const resetLink = ref('')
+const resetToken = ref('')
 
 const auditKind = ref('actions')
 const auditEntries = ref([])
@@ -93,6 +95,21 @@ async function removeUser(user) {
     await props.api('/admin/users/' + user.id, { method: 'DELETE' })
     users.value = users.value.filter(u => u.id !== user.id)
     notice.value = '用户已删除'
+  } catch (e) {
+    error.value = e.message
+  }
+}
+
+async function issueReset(user) {
+  error.value = ''
+  notice.value = ''
+  resetLink.value = ''
+  resetToken.value = ''
+  try {
+    const data = await props.api('/admin/users/' + user.id + '/password-reset', { method: 'POST' })
+    resetLink.value = data.reset_url
+    resetToken.value = data.token
+    notice.value = `已为 ${user.email} 生成一次性重置链接（30 分钟有效）`
   } catch (e) {
     error.value = e.message
   }
@@ -221,6 +238,7 @@ onMounted(() => loadUsers(true))
                     <button class="ghost" type="button" :disabled="isSelf(u)" @click="toggleStatus(u)">
                       {{ u.status === 'active' ? '停用' : '启用' }}
                     </button>
+                    <button class="ghost" type="button" @click="issueReset(u)">重置密码</button>
                     <button class="ghost danger-text" type="button" :disabled="isSelf(u)" @click="removeUser(u)">删除</button>
                   </div>
                 </td>
@@ -232,6 +250,13 @@ onMounted(() => loadUsers(true))
           </table>
         </div>
         <button v-if="nextCursor" class="ghost" type="button" :disabled="loadingUsers" @click="loadUsers(false)">加载更多</button>
+
+        <div v-if="resetLink" class="panel">
+          <h3>一次性重置链接</h3>
+          <input :value="resetLink" readonly />
+          <p class="muted">30 分钟内有效且只能使用一次；默认邮件发送写入服务端日志，也可直接把链接交给用户。</p>
+          <p class="muted">token: <code>{{ resetToken }}</code></p>
+        </div>
 
         <div class="panel">
           <h3>新建用户</h3>

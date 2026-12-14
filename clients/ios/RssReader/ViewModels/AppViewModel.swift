@@ -117,10 +117,10 @@ final class AppViewModel: ObservableObject {
             _ = try await sync.pullChanges(waitSeconds: waitSeconds)
             state.offline = false
             await reloadLocal()
-        } catch let error as APIError where error.status == 401 {
+        } catch let error as APIError where AuthPolicy.shouldClearCredentials(status: error.status, code: error.code) {
             keychain.clear()
             state.loggedIn = false
-            state.error = "登录已失效，请重新登录"
+            state.error = AuthPolicy.message(status: error.status, code: error.code, fallback: error.detail)
         } catch {
             state.offline = true
             state.error = describe(error)

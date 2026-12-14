@@ -69,12 +69,16 @@ func (l *rateLimiter) allow(key string, now time.Time) (bool, int, time.Duration
 
 func (s *Server) rateLimit(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !(strings.HasPrefix(r.URL.Path, "/api/") || strings.HasPrefix(r.URL.Path, "/reader/") || r.URL.Path == "/accounts/ClientLogin") {
+		if !strings.HasPrefix(r.URL.Path, "/api/") &&
+			!strings.HasPrefix(r.URL.Path, "/reader/") &&
+			r.URL.Path != "/accounts/ClientLogin" {
 			next.ServeHTTP(w, r)
 			return
 		}
 		login := r.URL.Path == "/api/v1/auth/login" || r.URL.Path == "/api/v1/auth/tokens" ||
 			r.URL.Path == "/api/v1/auth/register" || r.URL.Path == "/api/v1/setup" ||
+			r.URL.Path == "/api/v1/auth/password-reset" ||
+			r.URL.Path == "/api/v1/auth/password-reset/request" ||
 			r.URL.Path == "/accounts/ClientLogin"
 		limiter := s.apiLimiter
 		limit := s.cfg.RateLimitPerMinute

@@ -226,12 +226,12 @@ func (s *Store) upsertArticleTx(tx *sql.Tx, sourceID string, in ArticleInput) (U
 		for rows.Next() {
 			var u string
 			if err := rows.Scan(&u); err != nil {
-				rows.Close()
+				_ = rows.Close() // the scan error is the failure we report
 				return UpsertResult{}, err
 			}
 			users = append(users, u)
 		}
-		rows.Close()
+		_ = rows.Close() // read-only cursor; close errors cannot change the result
 		for _, u := range users {
 			if err := s.emit(tx, u, "article", id, "upsert", now); err != nil {
 				return UpsertResult{}, err
@@ -337,12 +337,12 @@ func (s *Store) clearArticleMedia(tx *sql.Tx, articleID string) error {
 	for rows.Next() {
 		var id string
 		if err := rows.Scan(&id); err != nil {
-			rows.Close()
+			_ = rows.Close() // the scan error is the failure we report
 			return err
 		}
 		ids = append(ids, id)
 	}
-	rows.Close()
+	_ = rows.Close() // read-only cursor; close errors cannot change the result
 	for _, id := range ids {
 		if _, err := tx.Exec(`UPDATE media_assets SET ref_count=MAX(ref_count-1,0) WHERE id=?`, id); err != nil {
 			return err
@@ -449,7 +449,7 @@ func (s *Store) ListArticles(f ArticleFilter) (ArticlePage, error) {
 	if err != nil {
 		return ArticlePage{}, err
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }() // read-only cursor; close errors cannot change the page
 	page := ArticlePage{Items: make([]ArticleSummary, 0, f.Limit)}
 	for rows.Next() {
 		var a ArticleSummary
@@ -712,7 +712,7 @@ func (s *Store) ArticleAssets(userID, articleID string) ([]Asset, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }() // read-only cursor; close errors cannot change the result
 	out := make([]Asset, 0)
 	for rows.Next() {
 		var a Asset

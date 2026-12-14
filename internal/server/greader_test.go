@@ -24,7 +24,7 @@ func TestGReaderMinimalSubset(t *testing.T) {
 		t.Fatal(err)
 	}
 	data, _ := io.ReadAll(res.Body)
-	res.Body.Close()
+	closeBody(t, res.Body)
 	if res.StatusCode != 200 {
 		t.Fatalf("ClientLogin: %d %s", res.StatusCode, data)
 	}
@@ -46,7 +46,7 @@ func TestGReaderMinimalSubset(t *testing.T) {
 		t.Fatal(err)
 	}
 	tbody, _ := io.ReadAll(tres.Body)
-	tres.Body.Close()
+	closeBody(t, tres.Body)
 	if tres.StatusCode != 200 || strings.TrimSpace(string(tbody)) != auth {
 		t.Fatalf("token: %d %q", tres.StatusCode, tbody)
 	}
@@ -58,7 +58,7 @@ func TestGReaderMinimalSubset(t *testing.T) {
 		t.Fatal(err)
 	}
 	sbody, _ := io.ReadAll(sres.Body)
-	sres.Body.Close()
+	closeBody(t, sres.Body)
 	var list struct {
 		Subscriptions []struct{ ID, Title string } `json:"subscriptions"`
 	}
@@ -76,7 +76,7 @@ func TestGReaderMinimalSubset(t *testing.T) {
 		t.Fatal(err)
 	}
 	ubody, _ := io.ReadAll(ures.Body)
-	ures.Body.Close()
+	closeBody(t, ures.Body)
 	var unread struct {
 		UnreadCounts []struct {
 			ID    string `json:"id"`
@@ -102,7 +102,7 @@ func TestGReaderMinimalSubset(t *testing.T) {
 		t.Fatal(err)
 	}
 	ebody, _ := io.ReadAll(eres.Body)
-	eres.Body.Close()
+	closeBody(t, eres.Body)
 	if eres.StatusCode != 200 || strings.TrimSpace(string(ebody)) != "OK" {
 		t.Fatalf("edit-tag: %d %q", eres.StatusCode, ebody)
 	}
