@@ -1,0 +1,41 @@
+name: rss-reader
+
+services:
+  rss:
+    build:
+      context: .
+    image: rss-reader:local
+    ports:
+      - "${RSS_PORT:-8080}:8080"
+    environment:
+      RSS_ADMIN_EMAIL: ${RSS_ADMIN_EMAIL:-admin@example.com}
+      RSS_ADMIN_PASSWORD: ${RSS_ADMIN_PASSWORD:?set RSS_ADMIN_PASSWORD}
+      RSS_BASE_URL: ${RSS_BASE_URL:-}
+      RSS_SECRET_KEY_FILE: /run/secrets/rss_secret_key
+      RSS_CHANGE_RETENTION: ${RSS_CHANGE_RETENTION:-720h}
+      RSS_CLEANUP_INTERVAL: ${RSS_CLEANUP_INTERVAL:-1h}
+    secrets:
+      - rss_secret_key
+    volumes:
+      - rss-data:/data
+    restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8080/api/v1/meta >/dev/null || exit 1"]
+      interval: 30s
+      timeout: 3s
+      retries: 3
+      start_period: 10s
+
+secrets:
+  rss_secret_key:
+    file: ./deploy/secret.key
+
+volumes:
+  rss-data:

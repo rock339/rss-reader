@@ -1,0 +1,12 @@
+.git
+data
+bin
+backups
+web/node_modules
+freshrss_src
+*.db
+*.db-wal
+*.db-shm
+*.log
+.screenshots
+deploy/secret.key

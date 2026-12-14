@@ -1,0 +1,36 @@
+[Unit]
+Description=RSS Reader
+Documentation=https://github.com/example/rss-reader
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=rssreader
+Group=rssreader
+StateDirectory=rss-reader
+StateDirectoryMode=0700
+EnvironmentFile=-/etc/rss-reader/rss-reader.env
+ExecStart=/usr/local/bin/rssd
+Restart=on-failure
+RestartSec=5s
+UMask=0077
+LimitNOFILE=65536
+
+# Hardening
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+LockPersonality=true
+MemoryDenyWriteExecute=true
+SystemCallArchitectures=native
+ReadWritePaths=/var/lib/rss-reader
+
+[Install]
+WantedBy=multi-user.target

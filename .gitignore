@@ -1,0 +1,17 @@
+data/
+bin/
+*.db
+*.db-wal
+*.db-shm
+web/node_modules/
+.screenshots/
+*.log
+deploy/secret.key
+backups/
+internal/server/dist/
+web/dist/
+freshrss_src/
+*.db.bak-*
+*.tar.gz
+*.sha256
+coverage.out
