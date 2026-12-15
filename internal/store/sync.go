@@ -189,8 +189,8 @@ func (s *Store) articleSummariesByIDs(userID string, ids []string) (map[string]A
 		LEFT JOIN subscriptions s ON s.source_id=a.source_id AND s.user_id=? AND s.deleted_at IS NULL
 		LEFT JOIN article_bodies b ON b.article_id=a.id
 		LEFT JOIN user_article_states st ON st.user_id=? AND st.article_id=a.id
-		WHERE a.id IN (`+placeholders(len(ids))+`) AND a.deleted_at IS NULL AND (s.id IS NOT NULL OR st.is_starred=1)`,
-		args...)
+		WHERE a.id IN (`+placeholders(len(ids))+`) AND a.deleted_at IS NULL AND (s.id IS NOT NULL OR st.is_starred=1) AND `+notHiddenForUser,
+		append(args, userID)...)
 	if err != nil {
 		return nil, err
 	}
@@ -355,7 +355,8 @@ func (s *Store) articleSummaryByID(userID, id string) (ArticleSummary, error) {
 		LEFT JOIN subscriptions s ON s.source_id=a.source_id AND s.user_id=? AND s.deleted_at IS NULL
 		LEFT JOIN article_bodies b ON b.article_id=a.id
 		LEFT JOIN user_article_states st ON st.user_id=? AND st.article_id=a.id
-		WHERE a.id=? AND a.deleted_at IS NULL AND (s.id IS NOT NULL OR st.is_starred=1)`, userID, userID, id).
+		WHERE a.id=? AND a.deleted_at IS NULL AND (s.id IS NOT NULL OR st.is_starred=1) AND `+notHiddenForUser,
+		userID, userID, id, userID).
 		Scan(&a.ID, &subID, &a.SourceID, &folderID, &a.Title, &a.Author, &a.URL, &pub, &fetch, &sortTS,
 			&a.Summary, &read, &starred, &a.StateVersion, &a.ContentVersion, &has)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -405,8 +406,8 @@ func (s *Store) MarkAllRead(userID string, folderID, subscriptionID *string, bef
 	// Collect visible article IDs in the scope, then upsert read state.
 	query := `SELECT a.id FROM articles a
 		JOIN subscriptions s ON s.source_id=a.source_id AND s.user_id=? AND s.deleted_at IS NULL
-		WHERE a.deleted_at IS NULL AND COALESCE(NULLIF(a.published_at,0),a.fetched_at)<=?`
-	args := []any{userID, unix(before)}
+		WHERE a.deleted_at IS NULL AND COALESCE(NULLIF(a.published_at,0),a.fetched_at)<=? AND ` + notHiddenForUser
+	args := []any{userID, unix(before), userID}
 	if scope == "subscription" {
 		query += ` AND s.id=?`
 		args = append(args, scopeID)

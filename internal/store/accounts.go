@@ -213,6 +213,17 @@ func (s *Store) ListUsers(query, status, cursor string, limit int) ([]UserAccoun
 		next = encodeCursor(last.CreatedAt.Unix(), last.ID)
 		out = out[:limit]
 	}
+	ids := make([]string, len(out))
+	for i := range out {
+		ids[i] = out[i].ID
+	}
+	usage, err := s.usersUsage(ids)
+	if err != nil {
+		return nil, "", err
+	}
+	for i := range out {
+		out[i].Used = usage[out[i].ID]
+	}
 	return out, next, nil
 }
 
@@ -283,6 +294,11 @@ func (s *Store) UpdateUser(targetID string, up UserUpdate) (UserAccount, error) 
 			return UserAccount{}, err
 		}
 	}
+	if up.QuotaBytes != nil {
+		if _, err := s.applyQuotaTx(tx, targetID, *up.QuotaBytes, unix(s.now())); err != nil {
+			return UserAccount{}, err
+		}
+	}
 	if err := tx.Commit(); err != nil {
 		return UserAccount{}, err
 	}
@@ -339,6 +355,10 @@ func (s *Store) userAccount(userID string) (UserAccount, error) {
 		return UserAccount{}, err
 	}
 	u.CreatedAt, u.UpdatedAt = fromUnix(created), fromUnix(updated)
+	u.Used, err = s.UserUsage(userID)
+	if err != nil {
+		return UserAccount{}, err
+	}
 	return u, nil
 }
 

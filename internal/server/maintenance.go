@@ -20,6 +20,14 @@ func (s *Server) maintenance(ctx context.Context) {
 		if n > 0 {
 			slog.Info("cleanup changes", "deleted", n)
 		}
+		retention, err := s.store.EnforceAllPolicies()
+		if err != nil {
+			slog.Error("enforce retention and quotas", "error", err)
+			return
+		}
+		if retention.Hidden > 0 || retention.PurgedArticles > 0 {
+			slog.Info("retention cleanup", "hidden", retention.Hidden, "purged_articles", retention.PurgedArticles)
+		}
 	}
 	run()
 	t := time.NewTicker(interval)

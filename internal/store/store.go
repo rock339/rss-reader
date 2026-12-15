@@ -94,6 +94,7 @@ func (s *Store) migrate() error {
 			{5, s.migrateV5},
 			{6, s.migrateV6},
 			{7, s.migrateV7},
+			{8, s.migrateV8},
 		}
 		for _, step := range steps {
 			if version >= step.version {
@@ -232,6 +233,33 @@ func (s *Store) migrateV7() error {
 		return fmt.Errorf("create articles_global_sort_idx: %w", err)
 	}
 	if _, err := tx.Exec(`INSERT INTO schema_migrations(version,applied_at) VALUES(7,?)`, unix(s.now())); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// migrateV8 adds per-user retention/quota visibility tombstones. Existing
+// rows are untouched; the next maintenance pass applies the configured policy.
+func (s *Store) migrateV8() error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.Exec(`CREATE TABLE IF NOT EXISTS hidden_articles (
+		user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+		source_id TEXT NOT NULL,
+		guid_hash TEXT NOT NULL,
+		reason TEXT NOT NULL CHECK (reason IN ('retention','max_articles','quota')),
+		hidden_at INTEGER NOT NULL,
+		PRIMARY KEY (user_id,source_id,guid_hash)
+	) STRICT`); err != nil {
+		return fmt.Errorf("create hidden_articles: %w", err)
+	}
+	if _, err := tx.Exec(`CREATE INDEX IF NOT EXISTS hidden_articles_item_idx ON hidden_articles(source_id,guid_hash,user_id)`); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`INSERT INTO schema_migrations(version,applied_at) VALUES(8,?)`, unix(s.now())); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -533,6 +561,10 @@ func (s *Store) Authenticate(email, password string) (User, error) {
 		return User{}, ErrNotFound
 	}
 	u.CreatedAt = fromUnix(created)
+	u.Used, err = s.UserUsage(u.ID)
+	if err != nil {
+		return User{}, err
+	}
 	return u, nil
 }
 
@@ -759,6 +791,7 @@ func (s *Store) UpdateFolder(userID, id string, name *string, position *int, exp
 	if expectedVersion != nil && *expectedVersion != f.Version {
 		return Folder{}, ErrConflict
 	}
+	expected := f.Version
 	if name != nil {
 		f.Name = strings.TrimSpace(*name)
 		if f.Name == "" {
@@ -769,12 +802,17 @@ func (s *Store) UpdateFolder(userID, id string, name *string, position *int, exp
 		f.Position = *position
 	}
 	f.Version++
-	if _, err := tx.Exec(`UPDATE folders SET name=?,position=?,version=?,updated_at=? WHERE id=? AND user_id=?`,
-		f.Name, f.Position, f.Version, now, id, userID); err != nil {
+	res, err := tx.Exec(`UPDATE folders SET name=?,position=?,version=?,updated_at=?
+		WHERE id=? AND user_id=? AND deleted_at IS NULL AND version=?`,
+		f.Name, f.Position, f.Version, now, id, userID, expected)
+	if err != nil {
 		if strings.Contains(err.Error(), "UNIQUE") {
 			return Folder{}, ErrExists
 		}
 		return Folder{}, err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return Folder{}, ErrConflict
 	}
 	if err := s.emit(tx, userID, "folder", id, "upsert", now); err != nil {
 		return Folder{}, err

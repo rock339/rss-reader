@@ -660,4 +660,18 @@ func TestMigrateV7RepairsAndIndexes(t *testing.T) {
 	if indexes != 1 {
 		t.Fatalf("articles_global_sort_idx missing after migration")
 	}
+	var hiddenTable int
+	if err := reopened.db.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='hidden_articles'`).Scan(&hiddenTable); err != nil {
+		t.Fatal(err)
+	}
+	if hiddenTable != 1 {
+		t.Fatalf("hidden_articles missing after v8 migration")
+	}
+	var version int
+	if err := reopened.db.QueryRow(`SELECT MAX(version) FROM schema_migrations`).Scan(&version); err != nil {
+		t.Fatal(err)
+	}
+	if version != 8 {
+		t.Fatalf("schema version=%d, want 8", version)
+	}
 }

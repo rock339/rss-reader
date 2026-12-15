@@ -172,7 +172,14 @@ func (s *Server) handleRevokeToken(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, http.StatusOK, userFrom(r))
+	u := userFrom(r)
+	used, err := s.store.UserUsage(u.ID)
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	u.Used = used
+	writeJSON(w, http.StatusOK, u)
 }
 
 type folderCreate struct {
@@ -254,8 +261,8 @@ type subscriptionCreate struct {
 	Title         string  `json:"title"`
 	TTLSeconds    int     `json:"ttl_seconds"`
 	Paused        bool    `json:"paused"`
-	RetentionDays int     `json:"retention_days"`
-	MaxArticles   int     `json:"max_articles"`
+	RetentionDays *int    `json:"retention_days"`
+	MaxArticles   *int    `json:"max_articles"`
 }
 
 type subscriptionUpdate struct {
@@ -301,7 +308,7 @@ func (s *Server) handleCreateSubscription(w http.ResponseWriter, r *http.Request
 	}
 	u := userFrom(r)
 	s.notify.Notify(u.ID)
-	go func() { _, _ = s.refreshSubscription(context.Background(), u.ID, sub.ID) }()
+	s.startBackground(func(ctx context.Context) { _, _ = s.refreshSubscription(ctx, u.ID, sub.ID) })
 	writeJSON(w, http.StatusCreated, sub)
 }
 
@@ -374,15 +381,17 @@ func (s *Server) handleRefreshSubscription(w http.ResponseWriter, r *http.Reques
 		s.fail(w, r, err)
 		return
 	}
-	go func() {
-		n, err := s.refreshSubscription(context.Background(), u.ID, id)
+	if !s.startBackground(func(ctx context.Context) {
+		n, err := s.refreshSubscription(ctx, u.ID, id)
 		if err != nil {
 			_ = s.store.FinishJob(job.ID, "failed", nil, err.Error())
 		} else {
 			_ = s.store.FinishJob(job.ID, "done", map[string]any{"updated": n}, "")
 		}
 		s.notify.Notify(u.ID)
-	}()
+	}) {
+		_ = s.store.FinishJob(job.ID, "failed", nil, "server is shutting down")
+	}
 	writeJSON(w, http.StatusAccepted, jobView(job))
 }
 
@@ -602,7 +611,7 @@ func (s *Server) handleMarkAllRead(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, r, err)
 		return
 	}
-	go func() {
+	if !s.startBackground(func(context.Context) {
 		b, seq, err := s.store.MarkAllRead(u.ID, req.FolderID, req.SubscriptionID, before)
 		if err != nil {
 			_ = s.store.FinishJob(job.ID, "failed", nil, err.Error())
@@ -610,7 +619,9 @@ func (s *Server) handleMarkAllRead(w http.ResponseWriter, r *http.Request) {
 			_ = s.store.FinishJob(job.ID, "done", map[string]any{"bulk": b, "seq": seq}, "")
 			s.notify.Notify(u.ID)
 		}
-	}()
+	}) {
+		_ = s.store.FinishJob(job.ID, "failed", nil, "server is shutting down")
+	}
 	writeJSON(w, http.StatusAccepted, jobView(job))
 }
 
@@ -640,8 +651,8 @@ func (s *Server) handleFulltext(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, r, err)
 		return
 	}
-	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	if !s.startBackground(func(parent context.Context) {
+		ctx, cancel := context.WithTimeout(parent, 60*time.Second)
 		defer cancel()
 		raw, _, err := s.fetcher.FetchPage(ctx, article.URL)
 		if err == nil {
@@ -659,7 +670,9 @@ func (s *Server) handleFulltext(w http.ResponseWriter, r *http.Request) {
 		}
 		_ = s.store.FinishJob(job.ID, "failed", nil, err.Error())
 		s.notify.Notify(u.ID)
-	}()
+	}) {
+		_ = s.store.FinishJob(job.ID, "failed", nil, "server is shutting down")
+	}
 	writeJSON(w, http.StatusAccepted, jobView(job))
 }
 

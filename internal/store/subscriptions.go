@@ -38,8 +38,8 @@ type CreateSubscriptionParams struct {
 	Title         string
 	TTLSeconds    int
 	Paused        bool
-	RetentionDays int
-	MaxArticles   int
+	RetentionDays *int
+	MaxArticles   *int
 }
 
 type UpdateSubscriptionParams struct {
@@ -112,11 +112,16 @@ func (s *Store) CreateSubscription(userID string, p CreateSubscriptionParams) (S
 	if p.TTLSeconds != 0 && p.TTLSeconds < 900 {
 		return Subscription{}, fmt.Errorf("%w: ttl_seconds must be 0 or >= 900", ErrInvalid)
 	}
-	if p.RetentionDays == 0 {
-		p.RetentionDays = 90
+	retentionDays := 90
+	maxArticles := 1000
+	if p.RetentionDays != nil {
+		retentionDays = *p.RetentionDays
 	}
-	if p.MaxArticles == 0 {
-		p.MaxArticles = 1000
+	if p.MaxArticles != nil {
+		maxArticles = *p.MaxArticles
+	}
+	if err := validateRetentionLimits(retentionDays, maxArticles); err != nil {
+		return Subscription{}, err
 	}
 	if p.FolderID != nil {
 		var n int
@@ -141,13 +146,20 @@ func (s *Store) CreateSubscription(userID string, p CreateSubscriptionParams) (S
 	id := uuid.Must(uuid.NewV7()).String()
 	if _, err := tx.Exec(`INSERT INTO subscriptions(id,user_id,source_id,folder_id,custom_title,ttl_seconds,paused,retention_days,max_articles,version,created_at,updated_at)
 		VALUES(?,?,?,?,?,?,?,?,?,1,?,?)`,
-		id, userID, sourceID, p.FolderID, nullIfEmpty(p.Title), p.TTLSeconds, boolInt(p.Paused), p.RetentionDays, p.MaxArticles, now, now); err != nil {
+		id, userID, sourceID, p.FolderID, nullIfEmpty(p.Title), p.TTLSeconds, boolInt(p.Paused), retentionDays, maxArticles, now, now); err != nil {
 		if strings.Contains(err.Error(), "UNIQUE") {
 			return Subscription{}, ErrExists
 		}
 		return Subscription{}, err
 	}
+	// Re-subscribing starts a new retention window for this source.
+	if _, err := tx.Exec(`DELETE FROM hidden_articles WHERE user_id=? AND source_id=?`, userID, sourceID); err != nil {
+		return Subscription{}, err
+	}
 	if err := s.emit(tx, userID, "subscription", id, "upsert", now); err != nil {
+		return Subscription{}, err
+	}
+	if _, err := s.applyRetentionTx(tx, userID, now); err != nil {
 		return Subscription{}, err
 	}
 	if err := tx.Commit(); err != nil {
@@ -208,8 +220,16 @@ func (s *Store) ListSubscriptions(userID string) ([]Subscription, error) {
 	return out, rows.Err()
 }
 
+type queryRower interface {
+	QueryRow(query string, args ...any) *sql.Row
+}
+
 func (s *Store) GetSubscription(userID, id string) (Subscription, error) {
-	row := s.db.QueryRow(`SELECT s.id,s.source_id,s.folder_id,
+	return getSubscription(s.db, userID, id)
+}
+
+func getSubscription(q queryRower, userID, id string) (Subscription, error) {
+	row := q.QueryRow(`SELECT s.id,s.source_id,s.folder_id,
 		COALESCE(NULLIF(s.custom_title,''), NULLIF(f.title,''), f.canonical_url),
 		f.canonical_url,f.site_url,f.kind,COALESCE(st.unread_count,0),
 		s.paused,s.ttl_seconds,s.retention_days,s.max_articles,s.version,
@@ -259,8 +279,20 @@ func scanSubscription(row rowScanner) (Subscription, error) {
 }
 
 func (s *Store) UpdateSubscription(userID, id string, p UpdateSubscriptionParams) (Subscription, error) {
-	cur, err := s.GetSubscription(userID, id)
+	tx, err := s.db.Begin()
 	if err != nil {
+		return Subscription{}, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	// Read and update under the same immediate write transaction. The DSN uses
+	// _txlock=immediate, so no other writer can advance version in between.
+	cur, err := getSubscription(tx, userID, id)
+	if err != nil {
+		return Subscription{}, err
+	}
+	// cur.Title is the display title (custom title or feed title). Updating an
+	// unrelated field must not accidentally pin the feed title as custom.
+	if err := tx.QueryRow(`SELECT COALESCE(custom_title,'') FROM subscriptions WHERE id=? AND user_id=?`, id, userID).Scan(&cur.Title); err != nil {
 		return Subscription{}, err
 	}
 	if p.Version != nil && *p.Version != cur.Version {
@@ -270,7 +302,7 @@ func (s *Store) UpdateSubscription(userID, id string, p UpdateSubscriptionParams
 		cur.FolderID = *p.FolderID
 		if cur.FolderID != nil {
 			var n int
-			if err := s.db.QueryRow(`SELECT COUNT(*) FROM folders WHERE id=? AND user_id=? AND deleted_at IS NULL`, *cur.FolderID, userID).Scan(&n); err != nil {
+			if err := tx.QueryRow(`SELECT COUNT(*) FROM folders WHERE id=? AND user_id=? AND deleted_at IS NULL`, *cur.FolderID, userID).Scan(&n); err != nil {
 				return Subscription{}, err
 			}
 			if n == 0 {
@@ -300,20 +332,35 @@ func (s *Store) UpdateSubscription(userID, id string, p UpdateSubscriptionParams
 	if p.MaxArticles != nil {
 		cur.MaxArticles = *p.MaxArticles
 	}
+	if err := validateRetentionLimits(cur.RetentionDays, cur.MaxArticles); err != nil {
+		return Subscription{}, err
+	}
+	expectedVersion := cur.Version
 	now := unix(s.now())
 	cur.Version++
-	tx, err := s.db.Begin()
+	res, err := tx.Exec(`UPDATE subscriptions SET folder_id=?,custom_title=?,ttl_seconds=?,paused=?,retention_days=?,max_articles=?,version=?,updated_at=?
+		WHERE id=? AND user_id=? AND deleted_at IS NULL AND version=?`,
+		cur.FolderID, nullIfEmpty(cur.Title), cur.TTLSeconds, boolInt(cur.Paused), cur.RetentionDays, cur.MaxArticles, cur.Version, now, id, userID, expectedVersion)
 	if err != nil {
 		return Subscription{}, err
 	}
-	defer func() { _ = tx.Rollback() }()
-	if _, err := tx.Exec(`UPDATE subscriptions SET folder_id=?,custom_title=?,ttl_seconds=?,paused=?,retention_days=?,max_articles=?,version=?,updated_at=?
-		WHERE id=? AND user_id=? AND deleted_at IS NULL`,
-		cur.FolderID, nullIfEmpty(cur.Title), cur.TTLSeconds, boolInt(cur.Paused), cur.RetentionDays, cur.MaxArticles, cur.Version, now, id, userID); err != nil {
-		return Subscription{}, err
+	if n, _ := res.RowsAffected(); n == 0 {
+		var exists int
+		if err := tx.QueryRow(`SELECT COUNT(*) FROM subscriptions WHERE id=? AND user_id=? AND deleted_at IS NULL`, id, userID).Scan(&exists); err != nil {
+			return Subscription{}, err
+		}
+		if exists == 0 {
+			return Subscription{}, ErrNotFound
+		}
+		return Subscription{}, ErrConflict
 	}
 	if err := s.emit(tx, userID, "subscription", id, "upsert", now); err != nil {
 		return Subscription{}, err
+	}
+	if p.RetentionDays != nil || p.MaxArticles != nil {
+		if _, err := s.applyRetentionTx(tx, userID, now); err != nil {
+			return Subscription{}, err
+		}
 	}
 	if err := tx.Commit(); err != nil {
 		return Subscription{}, err
@@ -328,6 +375,18 @@ func (s *Store) DeleteSubscription(userID, id string) error {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
+	var sourceID string
+	if err := tx.QueryRow(`SELECT source_id FROM subscriptions WHERE id=? AND user_id=? AND deleted_at IS NULL`, id, userID).Scan(&sourceID); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrNotFound
+		}
+		return err
+	}
+	// The subscription is going away, so its retention tombstones no longer
+	// serve a purpose. Starred articles remain visible through their state.
+	if _, err := tx.Exec(`DELETE FROM hidden_articles WHERE user_id=? AND source_id=?`, userID, sourceID); err != nil {
+		return err
+	}
 	res, err := tx.Exec(`UPDATE subscriptions SET deleted_at=?,updated_at=?,version=version+1 WHERE id=? AND user_id=? AND deleted_at IS NULL`,
 		now, now, id, userID)
 	if err != nil {
@@ -438,18 +497,27 @@ func (s *Store) RefreshSubscriptionStatsForSource(userID, sourceID string) error
 }
 
 func (s *Store) refreshSubscriptionStats(userID string, sourceID *string) error {
+	return refreshSubscriptionStatsAt(s.db, s.now(), userID, sourceID)
+}
+
+type sqlExecutor interface {
+	Exec(query string, args ...any) (sql.Result, error)
+}
+
+func refreshSubscriptionStatsAt(exec sqlExecutor, now time.Time, userID string, sourceID *string) error {
 	where := "s.user_id=? AND s.deleted_at IS NULL"
-	args := []any{unix(s.now()), userID}
+	args := []any{unix(now), userID}
 	if sourceID != nil {
 		where += " AND s.source_id=?"
 		args = append(args, *sourceID)
 	}
-	_, err := s.db.Exec(`INSERT INTO subscription_stats(user_id,subscription_id,unread_count,newest_article_at,updated_at)
+	_, err := exec.Exec(`INSERT INTO subscription_stats(user_id,subscription_id,unread_count,newest_article_at,updated_at)
 		SELECT s.user_id,s.id,
 			COALESCE(SUM(CASE WHEN a.id IS NOT NULL AND (st.is_read IS NULL OR st.is_read=0) THEN 1 ELSE 0 END),0),
 			MAX(COALESCE(NULLIF(a.published_at,0),a.fetched_at)),?
 		FROM subscriptions s
 		LEFT JOIN articles a ON a.source_id=s.source_id AND a.deleted_at IS NULL
+			AND NOT EXISTS (SELECT 1 FROM hidden_articles h WHERE h.user_id=s.user_id AND h.source_id=a.source_id AND h.guid_hash=a.guid_hash)
 		LEFT JOIN user_article_states st ON st.user_id=s.user_id AND st.article_id=a.id
 		WHERE `+where+`
 		GROUP BY s.user_id,s.id
@@ -457,6 +525,16 @@ func (s *Store) refreshSubscriptionStats(userID string, sourceID *string) error 
 			unread_count=excluded.unread_count,newest_article_at=excluded.newest_article_at,updated_at=excluded.updated_at`,
 		args...)
 	return err
+}
+
+func validateRetentionLimits(retentionDays, maxArticles int) error {
+	if retentionDays < 0 || retentionDays > 3650 {
+		return fmt.Errorf("%w: retention_days must be between 0 and 3650", ErrInvalid)
+	}
+	if maxArticles < 0 || maxArticles > 1000000 {
+		return fmt.Errorf("%w: max_articles must be between 0 and 1000000", ErrInvalid)
+	}
+	return nil
 }
 
 func nullIfEmpty(s string) any {

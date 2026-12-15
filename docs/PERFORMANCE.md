@@ -225,8 +225,8 @@ CGO_ENABLED=1 go test -race ./...
 ```
 
 - 图片下载是懒加载；首次访问有网络延迟，未计入 API p95。
-- 变更表尚未自动清理；10 万级变更流需要 Phase 1 的保留任务。
-- 订阅的 `retention_days` / `max_articles` / 用户 `quota_bytes` 目前只有存储与展示，没有实际清理或配额逻辑。
+- 变更表已由 `CleanupChanges` 按保留窗口自动清理。
+- 订阅的 `retention_days` / `max_articles` / 用户 `quota_bytes` 已实现按用户淘汰与定期兜底；大批量首次收敛的性能仍需在 10 万级数据上压测。
 - `websub_subscriptions(topic_url)` 缺索引，订阅列表 JOIN 该表时是 `SCAN w`（订阅数增长后会显现）。
 
 ## 13. 优化记录格式

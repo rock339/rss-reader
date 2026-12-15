@@ -150,6 +150,7 @@ Idempotency-Key: 0192e1a4-…
 - 相同 key + 相同请求体：返回首次结果，响应头 `Idempotency-Replayed: true`
 - 相同 key + 不同请求体：`409 idempotency_key_reused`
 - 批量状态 `POST /articles/state:batch` 使用同一套规则
+- `PATCH /folders/{id}` 与 `PATCH /subscriptions/{id}` 支持 `If-Match: <version>`；版本陈旧或并发竞争失败返回 `409 version_conflict`，未提供 `If-Match` 时仍执行合并更新
 - 其余写接口依赖唯一约束与状态检查（如重复邮箱返回 `already_exists`），客户端可安全重试 `GET`/`PUT` 语义的请求
 
 ## 5. 端点
@@ -211,6 +212,8 @@ GET /api/v1/meta
 
 文章列表 `limit` 1..200（默认 50），返回 `{items, next_cursor, has_more, server_seq}`。详情响应带 `ETag` 与 `content_html`（已清洗，图片重写为 `/api/v1/assets/{id}`）。
 
+订阅的 `retention_days` / `max_articles` 在创建和更新时生效：创建请求省略时分别为 90 / 1000，显式传 `0` 表示不限；更新时 `0` 同样表示不限。过期或超出条数的**未收藏**文章会对该用户隐藏并产生 `article/delete` 同步事件，不会直接删除其他订阅者仍可见的共享文章。维护任务也会按小时兜底执行；只有所有有效用户都不可见且无人收藏的全局文章才会被物理回收。淘汰视为从当前账户移除，调大限额不会自动恢复；删除并重新订阅该源会清除该用户对此源的历史淘汰记录，并从当前 Feed 窗口重新建立。
+
 ### 5.4 增量同步
 
 ```http
@@ -231,7 +234,7 @@ GET /api/v1/sync/status
 |---|---|---|
 | GET | `/admin/users` | 分页用户列表；`q` 邮箱搜索、`status` 过滤 |
 | POST | `/admin/users` | `{"email","password","role":"user|admin"}` 创建 |
-| PATCH | `/admin/users/{id}` | `{"role?","status?","quota_bytes?"}`；不能改自己的角色/状态 |
+| PATCH | `/admin/users/{id}` | `{"role?","status?","quota_bytes?"}`；不能改自己的角色/状态；`quota_bytes=0` 表示不限，调小配额会立即按由旧到新淘汰未收藏文章 |
 | DELETE | `/admin/users/{id}` | 软删除并吊销全部凭据；不能删除自己 |
 | POST | `/admin/users/{id}/password-reset` | 签发一次性重置令牌（30 分钟、单次使用） |
 | GET | `/admin/settings` | `{"site_name","allow_registration"}` |
@@ -249,6 +252,8 @@ GET /api/v1/sync/status
   "active_sessions": 2
 }
 ```
+
+`used_bytes` 是该用户当前可见正文与去重后已缓存媒体的逻辑用量，不代表共享媒体的全局磁盘占用。
 
 审计项：
 

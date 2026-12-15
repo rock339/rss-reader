@@ -37,7 +37,7 @@ CREATE TABLE schema_migrations (
 ) STRICT;
 
 INSERT INTO schema_migrations(version, applied_at)
-VALUES (7, CAST(strftime('%s', 'now') AS INTEGER));
+VALUES (8, CAST(strftime('%s', 'now') AS INTEGER));
 
 -- ---------------------------------------------------------------------------
 -- Identity and tenancy
@@ -244,6 +244,7 @@ CREATE TABLE subscriptions (
     ttl_seconds     INTEGER NOT NULL DEFAULT 0
                     CHECK (ttl_seconds = 0 OR ttl_seconds >= 900),
     paused          INTEGER NOT NULL DEFAULT 0 CHECK (paused IN (0, 1)),
+    -- 0 means unlimited for both; omitted create requests use 90/1000.
     retention_days  INTEGER NOT NULL DEFAULT 90
                     CHECK (retention_days BETWEEN 0 AND 3650),
     max_articles    INTEGER NOT NULL DEFAULT 1000
@@ -373,6 +374,19 @@ CREATE TABLE user_article_states (
     updated_at  INTEGER NOT NULL,
     PRIMARY KEY (user_id, article_id)
 ) STRICT;
+
+-- Per-user retention/quota eviction. This is visibility state, not global
+-- article deletion: other subscribers may still legitimately see the article.
+CREATE TABLE hidden_articles (
+    user_id     TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    source_id   TEXT NOT NULL,
+    guid_hash   TEXT NOT NULL,
+    reason      TEXT NOT NULL CHECK (reason IN ('retention', 'max_articles', 'quota')),
+    hidden_at   INTEGER NOT NULL,
+    PRIMARY KEY (user_id, source_id, guid_hash)
+) STRICT;
+
+CREATE INDEX hidden_articles_item_idx ON hidden_articles(source_id, guid_hash, user_id);
 
 -- Helps anti-join unread queries exclude read rows.
 CREATE INDEX user_article_states_read_idx

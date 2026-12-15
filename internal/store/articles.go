@@ -53,6 +53,17 @@ type ArticleState struct {
 	UpdatedAt time.Time `json:"updated_at"`
 }
 
+// notHiddenForUser excludes articles evicted by this user's retention or
+// quota policy. Alias a is required. The placeholder is the user ID.
+const notHiddenForUser = `NOT EXISTS (
+	SELECT 1 FROM hidden_articles h
+	WHERE h.user_id=? AND h.source_id=a.source_id AND h.guid_hash=a.guid_hash
+)`
+
+func notHiddenForUserColumn(userColumn string) string {
+	return strings.Replace(notHiddenForUser, "h.user_id=?", "h.user_id="+userColumn, 1)
+}
+
 type ArticleFilter struct {
 	UserID         string
 	FolderID       string
@@ -218,7 +229,8 @@ func (s *Store) upsertArticleTx(tx *sql.Tx, sourceID string, in ArticleInput) (U
 	}
 
 	if updated {
-		rows, err := tx.Query(`SELECT user_id FROM subscriptions WHERE source_id=? AND deleted_at IS NULL AND paused=0`, sourceID)
+		rows, err := tx.Query(`SELECT s.user_id FROM subscriptions s WHERE s.source_id=? AND s.deleted_at IS NULL AND s.paused=0
+		AND NOT EXISTS (SELECT 1 FROM hidden_articles h WHERE h.user_id=s.user_id AND h.source_id=? AND h.guid_hash=?)`, sourceID, sourceID, guidHash)
 		if err != nil {
 			return UpsertResult{}, err
 		}
@@ -385,7 +397,9 @@ func (s *Store) ListArticles(f ArticleFilter) (ArticlePage, error) {
 		f.Limit = 50
 	}
 	args := []any{f.UserID, f.UserID}
-	where := []string{"a.deleted_at IS NULL", "(s.id IS NOT NULL OR st.is_starred=1)"}
+	where := []string{"a.deleted_at IS NULL", "(s.id IS NOT NULL OR st.is_starred=1)", notHiddenForUser}
+	// The visibility fragment's user placeholder follows the two JOIN user IDs.
+	args = append(args, f.UserID)
 	if f.FolderID != "" {
 		where = append(where, "s.folder_id=?")
 		args = append(args, f.FolderID)
@@ -524,7 +538,8 @@ func (s *Store) GetArticle(userID, id string) (Article, error) {
 		LEFT JOIN subscriptions s ON s.source_id=a.source_id AND s.user_id=? AND s.deleted_at IS NULL
 		LEFT JOIN article_bodies b ON b.article_id=a.id
 		LEFT JOIN user_article_states st ON st.user_id=? AND st.article_id=a.id
-		WHERE a.id=? AND a.deleted_at IS NULL AND (s.id IS NOT NULL OR st.is_starred=1)`, userID, userID, id)
+		WHERE a.id=? AND a.deleted_at IS NULL AND (s.id IS NOT NULL OR st.is_starred=1) AND `+notHiddenForUser,
+		userID, userID, id, userID)
 	var a Article
 	var subID, folderID sql.NullString
 	var pub, fetch int64
@@ -687,7 +702,8 @@ func (s *Store) articleVisibleTx(tx *sql.Tx, userID, articleID string) (bool, er
 	err := tx.QueryRow(`SELECT COUNT(*) FROM articles a
 		LEFT JOIN subscriptions s ON s.source_id=a.source_id AND s.user_id=? AND s.deleted_at IS NULL
 		LEFT JOIN user_article_states st ON st.user_id=? AND st.article_id=a.id
-		WHERE a.id=? AND a.deleted_at IS NULL AND (s.id IS NOT NULL OR st.is_starred=1)`, userID, userID, articleID).Scan(&visible)
+		WHERE a.id=? AND a.deleted_at IS NULL AND (s.id IS NOT NULL OR st.is_starred=1) AND `+notHiddenForUser,
+		userID, userID, articleID, userID).Scan(&visible)
 	if err != nil {
 		return false, err
 	}
@@ -819,8 +835,8 @@ func (s *Store) AssetForServe(userID, id string) (AssetRecord, error) {
 			SELECT 1 FROM articles a
 			LEFT JOIN subscriptions s ON s.source_id=a.source_id AND s.user_id=? AND s.deleted_at IS NULL
 			LEFT JOIN user_article_states st ON st.user_id=? AND st.article_id=a.id
-			WHERE a.id=am.article_id AND a.deleted_at IS NULL AND (s.id IS NOT NULL OR st.is_starred=1)
-		) LIMIT 1`, id, userID, userID).
+			WHERE a.id=am.article_id AND a.deleted_at IS NULL AND (s.id IS NOT NULL OR st.is_starred=1) AND `+notHiddenForUser+`
+		) LIMIT 1`, id, userID, userID, userID).
 		Scan(&a.ID, &a.OriginalURL, &a.ContentType, &a.StorageKey, &a.Bytes, &a.ETag)
 	if errors.Is(err, sql.ErrNoRows) {
 		return AssetRecord{}, ErrNotFound

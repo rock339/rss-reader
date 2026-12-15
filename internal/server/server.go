@@ -73,6 +73,14 @@ type Server struct {
 	sourceMu     sync.Map
 	waitMu       sync.Mutex
 	waiters      map[string]int
+
+	lifecycleMu sync.Mutex
+	baseCtx     context.Context
+	cancel      context.CancelFunc
+	background  sync.WaitGroup
+	closing     bool
+	closeOnce   sync.Once
+	closeErr    error
 }
 
 func New(cfg Config) (*Server, error) {
@@ -125,11 +133,27 @@ func New(cfg Config) (*Server, error) {
 		admin:        admin,
 		waiters:      make(map[string]int),
 	}
+	s.baseCtx, s.cancel = context.WithCancel(context.Background())
 	s.routes()
 	return s, nil
 }
 
-func (s *Server) Close() error        { return s.store.Close() }
+// Close cancels detached background work and waits for it to finish before
+// closing the database. HTTP shutdown is performed by cmd/rssd before Close.
+func (s *Server) Close() error {
+	s.closeOnce.Do(func() {
+		s.lifecycleMu.Lock()
+		s.closing = true
+		s.cancel()
+		s.notify.Close()
+		s.lifecycleMu.Unlock()
+		// No new work can be added after closing is set, so WaitGroup use is safe.
+		s.background.Wait()
+		s.closeErr = s.store.Close()
+	})
+	return s.closeErr
+}
+
 func (s *Server) Store() *store.Store { return s.store }
 func (s *Server) AdminEmail() string  { return s.cfg.AdminEmail }
 
@@ -139,7 +163,15 @@ func (s *Server) FetchSource(ctx context.Context, sourceID string) (int, error) 
 	return s.fetchSource(ctx, sourceID)
 }
 func (s *Server) Handler() http.Handler {
-	return s.recoverer(s.requestID(s.accessLog(s.securityHeaders(s.rateLimit(s.mux)))))
+	handler := s.recoverer(s.requestID(s.accessLog(s.securityHeaders(s.rateLimit(s.mux)))))
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !s.beginWork() {
+			writeProblem(w, r, http.StatusServiceUnavailable, "shutting_down", "server is shutting down", nil)
+			return
+		}
+		defer s.background.Done()
+		handler.ServeHTTP(w, r)
+	})
 }
 
 func (s *Server) routes() {
@@ -237,12 +269,50 @@ func (s *Server) releaseWaiter(userID string) {
 	}
 }
 
+// Run starts long-running loops. Their lifetime follows both ctx and Close.
 func (s *Server) Run(ctx context.Context) error {
-	go s.scheduler(ctx)
-	go s.maintenance(ctx)
-	go s.webSubLoop(ctx)
-	<-ctx.Done()
+	runCtx, cancel := context.WithCancel(ctx)
+	stopCloseForward := context.AfterFunc(s.baseCtx, cancel)
+	defer stopCloseForward()
+	defer cancel()
+	for _, loop := range []func(context.Context){
+		func(ctx context.Context) { s.scheduler(runCtx) },
+		func(ctx context.Context) { s.maintenance(runCtx) },
+		func(ctx context.Context) { s.webSubLoop(runCtx) },
+	} {
+		if !s.startBackground(loop) {
+			return nil
+		}
+	}
+	select {
+	case <-ctx.Done():
+	case <-runCtx.Done():
+	}
 	return nil
+}
+
+// startBackground runs work that must finish before Close releases the store.
+// Request-scoped contexts should be used when the work belongs to an HTTP
+// request; this helper is for detached jobs and post-import refreshes.
+func (s *Server) beginWork() bool {
+	s.lifecycleMu.Lock()
+	defer s.lifecycleMu.Unlock()
+	if s.closing || s.baseCtx == nil || s.baseCtx.Err() != nil {
+		return false
+	}
+	s.background.Add(1)
+	return true
+}
+
+func (s *Server) startBackground(fn func(context.Context)) bool {
+	if !s.beginWork() {
+		return false
+	}
+	go func() {
+		defer s.background.Done()
+		fn(s.baseCtx)
+	}()
+	return true
 }
 
 // ---------------------------------------------------------------------------
