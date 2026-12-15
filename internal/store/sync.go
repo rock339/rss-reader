@@ -189,8 +189,8 @@ func (s *Store) articleSummariesByIDs(userID string, ids []string) (map[string]A
 		LEFT JOIN subscriptions s ON s.source_id=a.source_id AND s.user_id=? AND s.deleted_at IS NULL
 		LEFT JOIN article_bodies b ON b.article_id=a.id
 		LEFT JOIN user_article_states st ON st.user_id=? AND st.article_id=a.id
-		WHERE a.id IN (`+placeholders(len(ids))+`) AND a.deleted_at IS NULL AND (s.id IS NOT NULL OR st.is_starred=1)`,
-		args...)
+		WHERE a.id IN (`+placeholders(len(ids))+`) AND a.deleted_at IS NULL AND (s.id IS NOT NULL OR st.is_starred=1) AND `+notHiddenForUser,
+		append(args, userID)...)
 	if err != nil {
 		return nil, err
 	}
@@ -355,7 +355,8 @@ func (s *Store) articleSummaryByID(userID, id string) (ArticleSummary, error) {
 		LEFT JOIN subscriptions s ON s.source_id=a.source_id AND s.user_id=? AND s.deleted_at IS NULL
 		LEFT JOIN article_bodies b ON b.article_id=a.id
 		LEFT JOIN user_article_states st ON st.user_id=? AND st.article_id=a.id
-		WHERE a.id=? AND a.deleted_at IS NULL AND (s.id IS NOT NULL OR st.is_starred=1)`, userID, userID, id).
+		WHERE a.id=? AND a.deleted_at IS NULL AND (s.id IS NOT NULL OR st.is_starred=1) AND `+notHiddenForUser,
+		userID, userID, id, userID).
 		Scan(&a.ID, &subID, &a.SourceID, &folderID, &a.Title, &a.Author, &a.URL, &pub, &fetch, &sortTS,
 			&a.Summary, &read, &starred, &a.StateVersion, &a.ContentVersion, &has)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -402,41 +403,29 @@ func (s *Store) MarkAllRead(userID string, folderID, subscriptionID *string, bef
 	} else {
 		return BulkChange{}, 0, fmt.Errorf("%w: folder_id or subscription_id is required", ErrInvalid)
 	}
-	// Collect visible article IDs in the scope, then upsert read state.
-	query := `SELECT a.id FROM articles a
+	// One set-based upsert: the previous implementation issued one INSERT per
+	// article, so a large folder meant thousands of statements.
+	insert := `INSERT INTO user_article_states(user_id,article_id,is_read,is_starred,read_at,version,updated_at)
+		SELECT ?,a.id,1,0,?,1,?
+		FROM articles a
 		JOIN subscriptions s ON s.source_id=a.source_id AND s.user_id=? AND s.deleted_at IS NULL
-		WHERE a.deleted_at IS NULL AND COALESCE(NULLIF(a.published_at,0),a.fetched_at)<=?`
-	args := []any{userID, unix(before)}
+		WHERE a.deleted_at IS NULL AND COALESCE(NULLIF(a.published_at,0),a.fetched_at)<=? AND ` + notHiddenForUser
+	insertArgs := []any{userID, unix(now), unix(now), userID, unix(before), userID}
 	if scope == "subscription" {
-		query += ` AND s.id=?`
-		args = append(args, scopeID)
+		insert += ` AND s.id=?`
+		insertArgs = append(insertArgs, scopeID)
 	} else {
-		query += ` AND s.folder_id=?`
-		args = append(args, scopeID)
+		insert += ` AND s.folder_id=?`
+		insertArgs = append(insertArgs, scopeID)
 	}
-	rows, err := tx.Query(query, args...)
+	insert += ` ON CONFLICT(user_id,article_id) DO UPDATE SET
+		is_read=1,read_at=excluded.read_at,version=version+1,updated_at=excluded.updated_at`
+	res, err := tx.Exec(insert, insertArgs...)
 	if err != nil {
 		return BulkChange{}, 0, err
 	}
-	var ids []string
-	for rows.Next() {
-		var id string
-		if err := rows.Scan(&id); err != nil {
-			closeRows(rows)
-			return BulkChange{}, 0, err
-		}
-		ids = append(ids, id)
-	}
-	closeRows(rows)
-	for _, id := range ids {
-		if _, err := tx.Exec(`INSERT INTO user_article_states(user_id,article_id,is_read,is_starred,read_at,version,updated_at)
-			VALUES(?,?,1,0,?,1,?)
-			ON CONFLICT(user_id,article_id) DO UPDATE SET is_read=1,read_at=excluded.read_at,version=version+1,updated_at=excluded.updated_at`,
-			userID, id, unix(now), unix(now)); err != nil {
-			return BulkChange{}, 0, err
-		}
-	}
-	b := BulkChange{Scope: scope, FolderID: folderID, SubscriptionID: subscriptionID, EffectiveBefore: before, Updated: len(ids)}
+	affected, _ := res.RowsAffected()
+	b := BulkChange{Scope: scope, FolderID: folderID, SubscriptionID: subscriptionID, EffectiveBefore: before, Updated: int(affected)}
 	if err := s.emitWithPayload(tx, userID, "bulk_article_state", uuid.Must(uuid.NewV7()).String(), "upsert", unix(now), b); err != nil {
 		return BulkChange{}, 0, err
 	}

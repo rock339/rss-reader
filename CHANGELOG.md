@@ -4,6 +4,16 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- 文件夹与订阅的 `If-Match` 版本校验改为同一写事务内的原子比较更新，陈旧/并发写入返回 `409 version_conflict`，不再静默覆盖。
+- 订阅 `retention_days` / `max_articles` 与用户 `quota_bytes` 正式生效：按用户隐藏并发送删除同步事件，收藏与其他订阅者的可见文章保留，最后一个可见者消失后才回收全局正文；数据库迁移至 v9。
+- 后台抓取、全文、全部已读、OPML 刷新和 WebSub 任务纳入统一生命周期；关闭时取消并等待，长轮询立即唤醒，避免退出时数据库先关闭。
+- Feed 与图片抓取在拨号阶段再次校验目标 IP，关闭 DNS rebinding 绕过 SSRF 防护的窗口。
+- 图片代理改为 `private` 缓存，并对同一资源的并发下载做单飞，避免重复下载与共享缓存串号。
+- `/articles/batch` 改为批量查询正文与媒体，`mark-all-read` 改为单条集合 upsert，`websub_subscriptions(topic_url)` 补索引。
+- `limit` / 游标解析改为严格整数解析，`If-None-Match` 支持弱校验与逗号列表。
+
 ### Added
 
 **账户全生命周期**

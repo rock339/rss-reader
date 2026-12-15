@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 
 	"rssreader/internal/store"
 )
@@ -22,13 +23,13 @@ func (s *Server) handleAsset(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	etag := `"` + rec.ETag + `"`
-	if match := r.Header.Get("If-None-Match"); match != "" && match == etag {
+	if etagMatches(r.Header.Get("If-None-Match"), etag) {
 		w.Header().Set("ETag", etag)
 		w.WriteHeader(http.StatusNotModified)
 		return
 	}
 	if rec.StorageKey == "" {
-		rec, err = s.materializeAsset(r.Context(), rec)
+		rec, err = s.materializeAssetOnce(r.Context(), rec)
 		if err != nil {
 			writeProblem(w, r, http.StatusBadGateway, "asset_fetch_failed", err.Error(), nil)
 			return
@@ -53,8 +54,23 @@ func (s *Server) handleAsset(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("ETag", etag)
 	w.Header().Set("Content-Type", rec.ContentType)
 	w.Header().Set("Content-Disposition", "inline")
-	w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+	// The asset is only served to authenticated users who can see the article,
+	// so shared caches must not reuse it across accounts.
+	w.Header().Set("Cache-Control", "private, max-age=31536000, immutable")
 	http.ServeContent(w, r, rec.ID, info.ModTime().UTC(), f)
+}
+
+// materializeAssetOnce serialises downloads per asset so a page with many
+// concurrent image requests does not fetch and write the same bytes twice.
+func (s *Server) materializeAssetOnce(ctx context.Context, rec store.AssetRecord) (store.AssetRecord, error) {
+	v, _ := s.assetMu.LoadOrStore(rec.ID, &sync.Mutex{})
+	mu := v.(*sync.Mutex)
+	mu.Lock()
+	defer mu.Unlock()
+	if fresh, err := s.store.AssetRecordByID(rec.ID); err == nil && fresh.StorageKey != "" {
+		return fresh, nil
+	}
+	return s.materializeAsset(ctx, rec)
 }
 
 func (s *Server) materializeAsset(ctx context.Context, rec store.AssetRecord) (store.AssetRecord, error) {

@@ -94,6 +94,8 @@ func (s *Store) migrate() error {
 			{5, s.migrateV5},
 			{6, s.migrateV6},
 			{7, s.migrateV7},
+			{8, s.migrateV8},
+			{9, s.migrateV9},
 		}
 		for _, step := range steps {
 			if version >= step.version {
@@ -232,6 +234,49 @@ func (s *Store) migrateV7() error {
 		return fmt.Errorf("create articles_global_sort_idx: %w", err)
 	}
 	if _, err := tx.Exec(`INSERT INTO schema_migrations(version,applied_at) VALUES(7,?)`, unix(s.now())); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// migrateV8 adds per-user retention/quota visibility tombstones. Existing rows
+// are untouched; the next maintenance pass applies the configured policy.
+func (s *Store) migrateV8() error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.Exec(`CREATE TABLE IF NOT EXISTS hidden_articles (
+		user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+		source_id TEXT NOT NULL,
+		guid_hash TEXT NOT NULL,
+		reason TEXT NOT NULL CHECK (reason IN ('retention','max_articles','quota')),
+		hidden_at INTEGER NOT NULL,
+		PRIMARY KEY (user_id,source_id,guid_hash)
+	) STRICT`); err != nil {
+		return fmt.Errorf("create hidden_articles: %w", err)
+	}
+	if _, err := tx.Exec(`CREATE INDEX IF NOT EXISTS hidden_articles_item_idx ON hidden_articles(source_id,guid_hash,user_id)`); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`INSERT INTO schema_migrations(version,applied_at) VALUES(8,?)`, unix(s.now())); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// migrateV9 indexes websub topic_url, which subscription listings join on.
+func (s *Store) migrateV9() error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.Exec(`CREATE INDEX IF NOT EXISTS websub_subscriptions_topic_url_idx ON websub_subscriptions(topic_url)`); err != nil {
+		return fmt.Errorf("create websub topic_url index: %w", err)
+	}
+	if _, err := tx.Exec(`INSERT INTO schema_migrations(version,applied_at) VALUES(9,?)`, unix(s.now())); err != nil {
 		return err
 	}
 	return tx.Commit()

@@ -21,12 +21,12 @@ func (s *Store) SetFulltext(userID, articleID, title, html, text string) (Articl
 		return Article{}, err
 	}
 	defer func() { _ = tx.Rollback() }()
-	var sourceID, pageURL, currentTitle string
-	err = tx.QueryRow(`SELECT a.source_id,a.canonical_url,a.title FROM articles a
+	var sourceID, guidHash, pageURL, currentTitle string
+	err = tx.QueryRow(`SELECT a.source_id,a.guid_hash,a.canonical_url,a.title FROM articles a
 		LEFT JOIN subscriptions s ON s.source_id=a.source_id AND s.user_id=? AND s.deleted_at IS NULL
 		LEFT JOIN user_article_states st ON st.user_id=? AND st.article_id=a.id
-		WHERE a.id=? AND a.deleted_at IS NULL AND (s.id IS NOT NULL OR st.is_starred=1)`,
-		userID, userID, articleID).Scan(&sourceID, &pageURL, &currentTitle)
+		WHERE a.id=? AND a.deleted_at IS NULL AND (s.id IS NOT NULL OR st.is_starred=1) AND `+notHiddenForUser,
+		userID, userID, articleID, userID).Scan(&sourceID, &guidHash, &pageURL, &currentTitle)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Article{}, ErrNotFound
 	}
@@ -60,7 +60,8 @@ func (s *Store) SetFulltext(userID, articleID, title, html, text string) (Articl
 	if err := s.updateFTS(tx, articleID, title, text); err != nil {
 		return Article{}, err
 	}
-	rows, err := tx.Query(`SELECT user_id FROM subscriptions WHERE source_id=? AND deleted_at IS NULL AND paused=0`, sourceID)
+	rows, err := tx.Query(`SELECT s.user_id FROM subscriptions s WHERE s.source_id=? AND s.deleted_at IS NULL AND s.paused=0
+		AND NOT EXISTS (SELECT 1 FROM hidden_articles h WHERE h.user_id=s.user_id AND h.source_id=? AND h.guid_hash=?)`, sourceID, sourceID, guidHash)
 	if err != nil {
 		return Article{}, err
 	}

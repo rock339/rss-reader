@@ -44,8 +44,50 @@ type Fetcher struct {
 
 func NewFetcher(allowPrivate bool) *Fetcher {
 	f := &Fetcher{UserAgent: DefaultUserAgent, AllowPrivate: allowPrivate, MaxBytes: MaxFeedBytes}
+	dialer := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
+	transport := &http.Transport{
+		// No proxy: proxy dialing would move DNS resolution outside the
+		// address check below.
+		TLSHandshakeTimeout:   10 * time.Second,
+		ResponseHeaderTimeout: 20 * time.Second,
+		MaxIdleConns:          32,
+		IdleConnTimeout:       90 * time.Second,
+		// Validate the address actually dialed. ValidateURL resolves once
+		// before the request, so a TTL=0 domain could otherwise pass the check
+		// and then be re-resolved to a private address (DNS rebinding).
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			host, port, err := net.SplitHostPort(addr)
+			if err != nil {
+				return nil, err
+			}
+			ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+			if err != nil {
+				return nil, fmt.Errorf("resolve host: %w", err)
+			}
+			if !allowPrivate {
+				for _, ip := range ips {
+					if isPrivateIP(ip.IP) {
+						return nil, fmt.Errorf("private address is not allowed: %s", ip.IP)
+					}
+				}
+			}
+			var lastErr error
+			for _, ip := range ips {
+				conn, dialErr := dialer.DialContext(ctx, network, net.JoinHostPort(ip.IP.String(), port))
+				if dialErr == nil {
+					return conn, nil
+				}
+				lastErr = dialErr
+			}
+			if lastErr == nil {
+				lastErr = errors.New("host resolved to no addresses")
+			}
+			return nil, lastErr
+		},
+	}
 	f.Client = &http.Client{
-		Timeout: 20 * time.Second,
+		Timeout:   20 * time.Second,
+		Transport: transport,
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			if len(via) >= 5 {
 				return errors.New("too many redirects")

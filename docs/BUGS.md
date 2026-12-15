@@ -176,11 +176,10 @@
 | 媒体按 URL 占位 hash，不是字节级内容寻址 | 同一图片不同 URL 会重复存储 | Phase 1 下载后计算 SHA-256，合并引用 |
 | bootstrap 未按 per_feed 截断 | 大账号快照较大 | 后续加 cap |
 | Web outbox 用 localStorage | 队列很大时受 5 MiB 限制 | 迁移 IndexedDB |
-| WebSub secret 明文存 `secret_ciphertext` | 数据库泄露即泄露 secret | KMS/AES-GCM |
 | FTS trigram 索引体积偏大 | 磁盘占用增加 | 评估 unicode61/分片 |
 | 全文抓取覆盖 Feed 标题 | 列表标题可能变化 | 保留原标题或可配置 |
-| 无 `go test -race` | 本环境缺 gcc/CGO | CI 提供 gcc 后加入 |
-| 无全文/WebSub/GReader | Phase 2/3 | 按报告路线 |
+| 保留/配额淘汰不可恢复 | 调大限额不会让已淘汰文章回到账户 | 需要时重新抓取或重新订阅 |
+| Web 端只加载前 100 篇 | 深历史需移动端或后续补游标分页 | 接入 `next_cursor` 与增量同步 |
 | 单实例 SQLite | 多实例会分裂 | 切 PostgreSQL + 共享媒体 |
 
 ## 复现与回归

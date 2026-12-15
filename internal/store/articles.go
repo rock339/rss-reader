@@ -53,6 +53,13 @@ type ArticleState struct {
 	UpdatedAt time.Time `json:"updated_at"`
 }
 
+// notHiddenForUser excludes articles evicted by this user's retention or quota
+// policy. The query must alias articles as a and pass the user ID.
+const notHiddenForUser = `NOT EXISTS (
+	SELECT 1 FROM hidden_articles h
+	WHERE h.user_id=? AND h.source_id=a.source_id AND h.guid_hash=a.guid_hash
+)`
+
 type ArticleFilter struct {
 	UserID         string
 	FolderID       string
@@ -218,7 +225,9 @@ func (s *Store) upsertArticleTx(tx *sql.Tx, sourceID string, in ArticleInput) (U
 	}
 
 	if updated {
-		rows, err := tx.Query(`SELECT user_id FROM subscriptions WHERE source_id=? AND deleted_at IS NULL AND paused=0`, sourceID)
+		rows, err := tx.Query(`SELECT s.user_id FROM subscriptions s WHERE s.source_id=? AND s.deleted_at IS NULL AND s.paused=0
+			AND NOT EXISTS (SELECT 1 FROM hidden_articles h WHERE h.user_id=s.user_id AND h.source_id=? AND h.guid_hash=?)`,
+			sourceID, sourceID, guidHash)
 		if err != nil {
 			return UpsertResult{}, err
 		}
@@ -385,7 +394,9 @@ func (s *Store) ListArticles(f ArticleFilter) (ArticlePage, error) {
 		f.Limit = 50
 	}
 	args := []any{f.UserID, f.UserID}
-	where := []string{"a.deleted_at IS NULL", "(s.id IS NOT NULL OR st.is_starred=1)"}
+	where := []string{"a.deleted_at IS NULL", "(s.id IS NOT NULL OR st.is_starred=1)", notHiddenForUser}
+	// The visibility fragment's user placeholder follows the two JOIN user IDs.
+	args = append(args, f.UserID)
 	if f.FolderID != "" {
 		where = append(where, "s.folder_id=?")
 		args = append(args, f.FolderID)
@@ -508,8 +519,8 @@ func decodeCursor(c string) (int64, string, error) {
 	if len(parts) != 2 {
 		return 0, "", errors.New("invalid cursor")
 	}
-	var ts int64
-	if _, err := fmt.Sscanf(parts[0], "%d", &ts); err != nil {
+	ts, err := strconv.ParseInt(parts[0], 10, 64)
+	if err != nil {
 		return 0, "", err
 	}
 	return ts, parts[1], nil
@@ -524,7 +535,8 @@ func (s *Store) GetArticle(userID, id string) (Article, error) {
 		LEFT JOIN subscriptions s ON s.source_id=a.source_id AND s.user_id=? AND s.deleted_at IS NULL
 		LEFT JOIN article_bodies b ON b.article_id=a.id
 		LEFT JOIN user_article_states st ON st.user_id=? AND st.article_id=a.id
-		WHERE a.id=? AND a.deleted_at IS NULL AND (s.id IS NOT NULL OR st.is_starred=1)`, userID, userID, id)
+		WHERE a.id=? AND a.deleted_at IS NULL AND (s.id IS NOT NULL OR st.is_starred=1) AND `+notHiddenForUser,
+		userID, userID, id, userID)
 	var a Article
 	var subID, folderID sql.NullString
 	var pub, fetch int64
@@ -569,21 +581,114 @@ func (s *Store) ArticleIDByGUID(sourceID, guid string) (string, error) {
 	return id, err
 }
 
+// GetArticlesByIDs hydrates a batch in three queries instead of one point
+// query per article, preserving the caller's order.
 func (s *Store) GetArticlesByIDs(userID string, ids []string) ([]Article, []string, error) {
-	items := make([]Article, 0, len(ids))
+	if len(ids) == 0 {
+		return []Article{}, []string{}, nil
+	}
+	args := []any{userID, userID}
+	for _, id := range ids {
+		args = append(args, id)
+	}
+	args = append(args, userID)
+	rows, err := s.db.Query(`SELECT a.id,s.id,a.source_id,s.folder_id,a.title,a.author,a.canonical_url,a.published_at,a.fetched_at,
+		COALESCE(b.summary,''),COALESCE(st.is_read,0),COALESCE(st.is_starred,0),COALESCE(st.version,1),a.content_version,
+		EXISTS(SELECT 1 FROM article_media am WHERE am.article_id=a.id),
+		COALESCE(b.html,''),COALESCE(b.text,''),a.content_hash,COALESCE(b.source,'feed')
+		FROM articles a
+		LEFT JOIN subscriptions s ON s.source_id=a.source_id AND s.user_id=? AND s.deleted_at IS NULL
+		LEFT JOIN article_bodies b ON b.article_id=a.id
+		LEFT JOIN user_article_states st ON st.user_id=? AND st.article_id=a.id
+		WHERE a.id IN (`+placeholders(len(ids))+`) AND a.deleted_at IS NULL AND (s.id IS NOT NULL OR st.is_starred=1) AND `+notHiddenForUser,
+		args...)
+	if err != nil {
+		return nil, nil, err
+	}
+	byID := make(map[string]Article, len(ids))
+	for rows.Next() {
+		var a Article
+		var subID, folderID sql.NullString
+		var pub, fetch int64
+		var read, starred, has int
+		var bodySource, contentHash string
+		if err := rows.Scan(&a.ID, &subID, &a.SourceID, &folderID, &a.Title, &a.Author, &a.URL, &pub, &fetch,
+			&a.Summary, &read, &starred, &a.StateVersion, &a.ContentVersion, &has,
+			&a.ContentHTML, &a.ContentText, &contentHash, &bodySource); err != nil {
+			_ = rows.Close()
+			return nil, nil, err
+		}
+		if subID.Valid {
+			v := subID.String
+			a.SubscriptionID = &v
+		}
+		if folderID.Valid {
+			v := folderID.String
+			a.FolderID = &v
+		}
+		a.PublishedAt, a.FetchedAt = fromUnix(pub), fromUnix(fetch)
+		a.IsRead, a.IsStarred, a.HasAssets = read != 0, starred != 0, has != 0
+		a.ContentETag = contentHash + ":" + strconv.Itoa(a.ContentVersion)
+		if bodySource == "fulltext" {
+			a.FulltextStatus = "available"
+		} else {
+			a.FulltextStatus = "none"
+		}
+		byID[a.ID] = a
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return nil, nil, err
+	}
+	if err := rows.Close(); err != nil {
+		return nil, nil, err
+	}
+	assets, err := s.assetsByArticleIDs(ids)
+	if err != nil {
+		return nil, nil, err
+	}
+	items := make([]Article, 0, len(byID))
 	missing := make([]string, 0)
 	for _, id := range ids {
-		a, err := s.GetArticle(userID, id)
-		if errors.Is(err, ErrNotFound) {
+		a, ok := byID[id]
+		if !ok {
 			missing = append(missing, id)
 			continue
 		}
-		if err != nil {
-			return nil, nil, err
-		}
+		a.Assets = assets[id]
 		items = append(items, a)
 	}
 	return items, missing, nil
+}
+
+// assetsByArticleIDs loads media for many articles in one query.
+func (s *Store) assetsByArticleIDs(ids []string) (map[string][]Asset, error) {
+	out := make(map[string][]Asset, len(ids))
+	if len(ids) == 0 {
+		return out, nil
+	}
+	args := make([]any, 0, len(ids))
+	for _, id := range ids {
+		args = append(args, id)
+	}
+	rows, err := s.db.Query(`SELECT am.article_id,m.id,COALESCE(m.content_type,''),m.bytes,m.sha256,am.role
+		FROM article_media am JOIN media_assets m ON m.id=am.asset_id
+		WHERE am.article_id IN (`+placeholders(len(ids))+`) AND m.deleted_at IS NULL
+		ORDER BY am.article_id, am.position, am.id`, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	for rows.Next() {
+		var articleID string
+		var a Asset
+		if err := rows.Scan(&articleID, &a.ID, &a.ContentType, &a.Bytes, &a.ETag, &a.Role); err != nil {
+			return nil, err
+		}
+		a.URL = "/api/v1/assets/" + a.ID
+		out[articleID] = append(out[articleID], a)
+	}
+	return out, rows.Err()
 }
 
 func (s *Store) GetArticleState(userID, articleID string) (ArticleState, error) {
@@ -687,7 +792,8 @@ func (s *Store) articleVisibleTx(tx *sql.Tx, userID, articleID string) (bool, er
 	err := tx.QueryRow(`SELECT COUNT(*) FROM articles a
 		LEFT JOIN subscriptions s ON s.source_id=a.source_id AND s.user_id=? AND s.deleted_at IS NULL
 		LEFT JOIN user_article_states st ON st.user_id=? AND st.article_id=a.id
-		WHERE a.id=? AND a.deleted_at IS NULL AND (s.id IS NOT NULL OR st.is_starred=1)`, userID, userID, articleID).Scan(&visible)
+		WHERE a.id=? AND a.deleted_at IS NULL AND (s.id IS NOT NULL OR st.is_starred=1) AND `+notHiddenForUser,
+		userID, userID, articleID, userID).Scan(&visible)
 	if err != nil {
 		return false, err
 	}
@@ -819,8 +925,22 @@ func (s *Store) AssetForServe(userID, id string) (AssetRecord, error) {
 			SELECT 1 FROM articles a
 			LEFT JOIN subscriptions s ON s.source_id=a.source_id AND s.user_id=? AND s.deleted_at IS NULL
 			LEFT JOIN user_article_states st ON st.user_id=? AND st.article_id=a.id
-			WHERE a.id=am.article_id AND a.deleted_at IS NULL AND (s.id IS NOT NULL OR st.is_starred=1)
-		) LIMIT 1`, id, userID, userID).
+			WHERE a.id=am.article_id AND a.deleted_at IS NULL AND (s.id IS NOT NULL OR st.is_starred=1) AND `+notHiddenForUser+`
+		) LIMIT 1`, id, userID, userID, userID).
+		Scan(&a.ID, &a.OriginalURL, &a.ContentType, &a.StorageKey, &a.Bytes, &a.ETag)
+	if errors.Is(err, sql.ErrNoRows) {
+		return AssetRecord{}, ErrNotFound
+	}
+	return a, err
+}
+
+// AssetRecordByID loads a media row regardless of user visibility. Callers
+// must already have authorized access; it is used to re-check a cached copy.
+func (s *Store) AssetRecordByID(id string) (AssetRecord, error) {
+	var a AssetRecord
+	err := s.db.QueryRow(`SELECT m.id,am.original_url,COALESCE(m.content_type,''),COALESCE(m.storage_key,''),m.bytes,m.sha256
+		FROM media_assets m JOIN article_media am ON am.asset_id=m.id
+		WHERE m.id=? AND m.deleted_at IS NULL LIMIT 1`, id).
 		Scan(&a.ID, &a.OriginalURL, &a.ContentType, &a.StorageKey, &a.Bytes, &a.ETag)
 	if errors.Is(err, sql.ErrNoRows) {
 		return AssetRecord{}, ErrNotFound

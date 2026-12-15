@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"sync"
 
 	"rssreader/internal/store"
 )
@@ -121,9 +122,25 @@ func (s *Server) handleImportOPML(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	walk(doc.Body.Outlines, folderPtr)
-	for _, id := range importedSubs {
-		go func(id string) { _, _ = s.refreshSubscription(context.Background(), u.ID, id) }(id)
-	}
+	s.startBackground(func(ctx context.Context) {
+		sem := make(chan struct{}, 4)
+		var workers sync.WaitGroup
+		for _, id := range importedSubs {
+			select {
+			case <-ctx.Done():
+				workers.Wait()
+				return
+			case sem <- struct{}{}:
+			}
+			workers.Add(1)
+			go func(id string) {
+				defer workers.Done()
+				defer func() { <-sem }()
+				_, _ = s.refreshSubscription(ctx, u.ID, id)
+			}(id)
+		}
+		workers.Wait()
+	})
 	writeJSON(w, http.StatusOK, result)
 }
 

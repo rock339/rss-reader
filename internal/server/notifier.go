@@ -12,10 +12,27 @@ import (
 type Notifier struct {
 	mu      sync.Mutex
 	waiters map[string]chan struct{}
+	closed  bool
 }
 
 func NewNotifier() *Notifier {
 	return &Notifier{waiters: make(map[string]chan struct{})}
+}
+
+// Close wakes every waiter so HTTP shutdown is not delayed by long polls.
+func (n *Notifier) Close() {
+	n.mu.Lock()
+	if n.closed {
+		n.mu.Unlock()
+		return
+	}
+	n.closed = true
+	channels := n.waiters
+	n.waiters = make(map[string]chan struct{})
+	n.mu.Unlock()
+	for _, ch := range channels {
+		close(ch)
+	}
 }
 
 func (n *Notifier) Notify(userID string) {
@@ -33,6 +50,10 @@ func (n *Notifier) Wait(ctx context.Context, userID string, d time.Duration) boo
 		return false
 	}
 	n.mu.Lock()
+	if n.closed {
+		n.mu.Unlock()
+		return false
+	}
 	ch := n.waiters[userID]
 	if ch == nil {
 		ch = make(chan struct{}, 1)
