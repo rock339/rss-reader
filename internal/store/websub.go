@@ -122,17 +122,30 @@ func (s *Store) SourceByTopic(topic string) (Source, error) {
 	return s.SourceByID(id)
 }
 
-func (s *Store) RecordWebSubDelivery(subID, payloadHash string, signatureOK bool, status string) (bool, error) {
+func (s *Store) HasAcceptedWebSubDelivery(subID, payloadHash string) (bool, error) {
 	var exists int
-	if err := s.db.QueryRow(`SELECT COUNT(*) FROM websub_deliveries WHERE subscription_id=? AND payload_hash=? AND status='accepted'`,
-		subID, payloadHash).Scan(&exists); err != nil {
+	err := s.db.QueryRow(`SELECT 1 FROM websub_deliveries WHERE subscription_id=? AND payload_hash=? AND status='accepted' LIMIT 1`,
+		subID, payloadHash).Scan(&exists)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	return err == nil, err
+}
+
+func (s *Store) RecordWebSubDelivery(subID, payloadHash string, signatureOK bool, status string) (bool, error) {
+	if status != "accepted" {
+		_, err := s.db.Exec(`INSERT INTO websub_deliveries(id,subscription_id,received_at,payload_hash,signature_ok,status,created_at)
+			VALUES(?,?,?,?,?,?,?)`, uuid.Must(uuid.NewV7()).String(), subID, unix(s.now()), payloadHash, boolInt(signatureOK), status, unix(s.now()))
 		return false, err
 	}
-	duplicate := exists > 0 && status == "accepted"
-	if duplicate {
-		status = "duplicate"
+	now := unix(s.now())
+	res, err := s.db.Exec(`INSERT INTO websub_deliveries(id,subscription_id,received_at,payload_hash,signature_ok,status,created_at)
+		SELECT ?,?,?,?,1,'accepted',? WHERE NOT EXISTS (
+			SELECT 1 FROM websub_deliveries WHERE subscription_id=? AND payload_hash=? AND status='accepted'
+		)`, uuid.Must(uuid.NewV7()).String(), subID, now, payloadHash, now, subID, payloadHash)
+	if err != nil {
+		return false, err
 	}
-	_, err := s.db.Exec(`INSERT INTO websub_deliveries(id,subscription_id,received_at,payload_hash,signature_ok,status,created_at)
-		VALUES(?,?,?,?,?,?,?)`, uuid.Must(uuid.NewV7()).String(), subID, unix(s.now()), payloadHash, boolInt(signatureOK), status, unix(s.now()))
-	return duplicate, err
+	n, err := res.RowsAffected()
+	return n == 0, err
 }

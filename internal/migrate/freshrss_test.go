@@ -75,4 +75,61 @@ func TestFreshRSSImportFoldersFeedsAndState(t *testing.T) {
 	}
 }
 
+func TestFreshRSSExistingSubscriptionMatchesCanonicalURL(t *testing.T) {
+	dir := t.TempDir()
+	freshPath := filepath.Join(dir, "freshrss.db")
+	fdb, err := sql.Open("sqlite", freshPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, q := range []string{
+		`CREATE TABLE category(id INTEGER PRIMARY KEY,name TEXT)`,
+		`CREATE TABLE feed(id INTEGER PRIMARY KEY,url TEXT,name TEXT,category INTEGER)`,
+		`CREATE TABLE entry(id INTEGER PRIMARY KEY,guid TEXT,is_read INTEGER,is_favorite INTEGER,id_feed INTEGER)`,
+		`INSERT INTO feed(id,url,name,category) VALUES(10,'HTTPS://EXAMPLE.COM/feed.xml#legacy','Legacy',0)`,
+		`INSERT INTO entry(id,guid,is_read,is_favorite,id_feed) VALUES(1,'g1',1,0,10)`,
+	} {
+		if _, err := fdb.Exec(q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := fdb.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := server.DefaultConfig()
+	cfg.DBPath = filepath.Join(dir, "target.db")
+	cfg.DataDir = dir
+	cfg.AdminEmail = "migrate@example.com"
+	cfg.AdminPassword = "migrate12345"
+	app, err := server.New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = app.Close() }()
+
+	u, err := app.Store().UserByEmail(cfg.AdminEmail)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := app.Store().CreateSubscription(u.ID, store.CreateSubscriptionParams{URL: "https://example.com/feed.xml"}); err != nil {
+		t.Fatal(err)
+	}
+
+	st, err := FreshRSS(context.Background(), app, freshPath, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Subscriptions != 0 || st.SkippedStates != 1 {
+		t.Fatalf("canonical duplicate was not matched: %+v", st)
+	}
+	subs, err := app.Store().ListSubscriptions(u.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(subs) != 1 {
+		t.Fatalf("subscriptions = %d, want 1", len(subs))
+	}
+}
+
 func siteURL(r *http.Request) string { return "http://" + r.Host }

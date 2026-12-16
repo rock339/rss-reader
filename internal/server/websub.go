@@ -214,13 +214,17 @@ func (s *Server) handleWebSubPush(w http.ResponseWriter, r *http.Request) {
 	}
 	ok := verifyWebSubSignature(secret, body, signature)
 	payloadHash := sha256HexBytes(body)
-	duplicate, err := s.store.RecordWebSubDelivery(sub.ID, payloadHash, ok, map[bool]string{true: "accepted", false: "rejected"}[ok])
-	if err != nil {
-		http.Error(w, "record delivery", http.StatusInternalServerError)
+	if !ok {
+		if _, err := s.store.RecordWebSubDelivery(sub.ID, payloadHash, false, "rejected"); err != nil {
+			http.Error(w, "record delivery", http.StatusInternalServerError)
+			return
+		}
+		http.Error(w, "invalid signature", http.StatusForbidden)
 		return
 	}
-	if !ok {
-		http.Error(w, "invalid signature", http.StatusForbidden)
+	duplicate, err := s.store.HasAcceptedWebSubDelivery(sub.ID, payloadHash)
+	if err != nil {
+		http.Error(w, "check delivery", http.StatusInternalServerError)
 		return
 	}
 	if duplicate {
@@ -247,6 +251,12 @@ func (s *Server) handleWebSubPush(w http.ResponseWriter, r *http.Request) {
 	}
 	if _, err := s.store.UpsertArticles(src.ID, inputs); err != nil {
 		http.Error(w, "store failed", http.StatusInternalServerError)
+		return
+	}
+	// Record success only after articles are committed. A transient failure
+	// above therefore remains retryable with the same hub payload hash.
+	if _, err := s.store.RecordWebSubDelivery(sub.ID, payloadHash, true, "accepted"); err != nil {
+		http.Error(w, "record delivery", http.StatusInternalServerError)
 		return
 	}
 	subs, _ := s.store.ActiveSubscribers(src.ID)

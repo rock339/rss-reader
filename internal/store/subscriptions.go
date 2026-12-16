@@ -149,7 +149,7 @@ func (s *Store) CreateSubscription(userID string, p CreateSubscriptionParams) (S
 		VALUES(?,?,?,?,?,?,?,?,?,1,?,?)`,
 		id, userID, sourceID, p.FolderID, nullIfEmpty(p.Title), p.TTLSeconds, boolInt(p.Paused), retentionDays, maxArticles, now, now); err != nil {
 		if strings.Contains(err.Error(), "UNIQUE") {
-			return Subscription{}, ErrExists
+			return Subscription{}, fmt.Errorf("%w: %w", ErrExists, err)
 		}
 		return Subscription{}, err
 	}

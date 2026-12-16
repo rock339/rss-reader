@@ -379,12 +379,16 @@ func (s *Store) clearArticleMedia(tx *sql.Tx, articleID string) error {
 	for rows.Next() {
 		var id string
 		if err := rows.Scan(&id); err != nil {
-			_ = rows.Close() // the scan error is the failure we report
+			closeRows(rows)
 			return err
 		}
 		ids = append(ids, id)
 	}
-	_ = rows.Close() // read-only cursor; close errors cannot change the result
+	if err := rows.Err(); err != nil {
+		closeRows(rows)
+		return err
+	}
+	closeRows(rows)
 	for _, id := range ids {
 		if _, err := tx.Exec(`UPDATE media_assets SET ref_count=MAX(ref_count-1,0) WHERE id=?`, id); err != nil {
 			return err
@@ -485,6 +489,13 @@ func (s *Store) ListArticles(f ArticleFilter) (ArticlePage, error) {
 		WHERE ` + strings.Join(where, " AND ") + `
 		ORDER BY COALESCE(NULLIF(a.published_at,0),a.fetched_at) DESC, a.id DESC
 		LIMIT ?`
+	// Capture the replay baseline before reading the page. A commit between
+	// these two reads is included in changes and replayed; reading the seq
+	// afterwards could acknowledge a change missing from this list snapshot.
+	serverSeq := int64(0)
+	if st, err := s.SyncStatus(f.UserID); err == nil {
+		serverSeq = st.CurrentSeq
+	}
 	rows, err := s.db.Query(q, args...)
 	if err != nil {
 		return ArticlePage{}, err
@@ -522,10 +533,7 @@ func (s *Store) ListArticles(f ArticleFilter) (ArticlePage, error) {
 		c := encodeCursor(last.SortAt.Unix(), last.ID)
 		page.NextCursor = &c
 	}
-	st, err := s.SyncStatus(f.UserID)
-	if err == nil {
-		page.ServerSeq = st.CurrentSeq
-	}
+	page.ServerSeq = serverSeq
 	return page, nil
 }
 

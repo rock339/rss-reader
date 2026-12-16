@@ -1,5 +1,5 @@
 <script setup>
-import { computed, onMounted, ref } from 'vue'
+import { computed, onMounted, onUnmounted, ref } from 'vue'
 import {
   enqueue,
   loadOutbox,
@@ -47,6 +47,20 @@ const userKey = 'rss-reader-user-v1'
 const detailKey = 'rss-reader-details-v1'
 const themeKey = 'rss-reader-theme-v1'
 const details = ref({})
+const articleCursor = ref('')
+const hasMoreArticles = ref(false)
+const loadingMore = ref(false)
+let articleRequestSeq = 0
+let loadAllSeq = 0
+let syncPromise = null
+let syncUserId = ''
+let syncSeq = 0
+let authGeneration = 0
+let disposed = false
+let onlineHandler = null
+let offlineHandler = null
+let visibilityHandler = null
+let outboxTimer = null
 
 const filtered = computed(() => {
   let out = articles.value
@@ -77,6 +91,7 @@ async function api(path, options = {}) {
   })
   if (res.status === 401) {
     user.value = null
+    clearSyncUser()
     try { localStorage.removeItem(userKey) } catch { /* privacy */ }
     const err = new Error('请重新登录')
     err.status = 401
@@ -115,12 +130,16 @@ function applyServerState(id, st) {
   }
 }
 
-function mergeServerArticles(items) {
+function mergeServerArticles(items, append = false) {
   const previous = new Map(articles.value.map(a => [a.id, a]))
-  const merged = (items || []).map(a => {
+  const merged = append ? [...articles.value] : []
+  const positions = new Map(merged.map((a, index) => [a.id, index]))
+  for (const a of items || []) {
+    if (!a || !a.id) continue
     const old = previous.get(a.id)
+    let next = a
     if (old && (old.pending_read || old.pending_starred)) {
-      return {
+      next = {
         ...a,
         is_read: old.is_read,
         is_starred: old.is_starred,
@@ -128,14 +147,336 @@ function mergeServerArticles(items) {
         pending_starred: old.pending_starred
       }
     }
-    return a
-  })
-  for (const [id, old] of previous) {
-    if ((old.pending_read || old.pending_starred) && !merged.some(a => a.id === id)) {
-      merged.unshift(old)
+    if (positions.has(a.id)) merged[positions.get(a.id)] = next
+    else {
+      positions.set(a.id, merged.length)
+      merged.push(next)
+    }
+  }
+  if (!append) {
+    for (const [id, old] of previous) {
+      if ((old.pending_read || old.pending_starred) && !positions.has(id)) {
+        merged.unshift(old)
+        positions.set(id, 0)
+      }
     }
   }
   return merged
+}
+
+function saveArticleCache() {
+  try { localStorage.setItem(cacheKey, JSON.stringify(articles.value)) } catch { /* quota/privacy */ }
+}
+
+const syncCursorPrefix = 'rss-reader-sync-seq-v1:'
+let articleServerSeq = 0
+let fullListServerSeq = 0
+let syncCursorKnown = false
+
+function syncCursorKey(uid) {
+  return syncCursorPrefix + uid
+}
+
+function readSyncCursor(uid) {
+  try {
+    const raw = localStorage.getItem(syncCursorKey(uid))
+    if (raw === null) return null
+    const value = Number(raw)
+    return Number.isSafeInteger(value) && value >= 0 ? value : 0
+  } catch {
+    return null
+  }
+}
+
+function saveSyncCursor() {
+  if (!syncUserId) return
+  try { localStorage.setItem(syncCursorKey(syncUserId), String(syncSeq)) } catch { /* quota/privacy */ }
+}
+
+function seqValue(value, fallback = 0) {
+  const n = Number(value)
+  return Number.isSafeInteger(n) && n >= 0 ? n : fallback
+}
+
+function activateUser(u) {
+  authGeneration++
+  user.value = u
+  if (syncUserId !== u.id) {
+    syncUserId = u.id
+    const stored = readSyncCursor(u.id)
+    syncSeq = stored ?? 0
+    syncCursorKnown = stored !== null
+    articleServerSeq = 0
+    fullListServerSeq = 0
+  }
+}
+
+function clearSyncUser() {
+  authGeneration++
+  syncUserId = ''
+  syncSeq = 0
+  syncCursorKnown = false
+  articleServerSeq = 0
+  fullListServerSeq = 0
+  syncPromise = null
+}
+
+function hasPendingMutation(id) {
+  return articles.value.some(a => a.id === id && (a.pending_read || a.pending_starred)) ||
+    outboxQueue.value.some(op => op.article_id === id && op.state === 'pending')
+}
+
+function replaceArticle(id, next) {
+  const index = articles.value.findIndex(a => a.id === id)
+  if (index >= 0) {
+    const items = [...articles.value]
+    items[index] = next
+    articles.value = items
+  }
+  if (selected.value?.id === id) selected.value = { ...selected.value, ...next }
+}
+
+function removeArticle(id) {
+  // Keep an optimistic item until its queued mutation is acknowledged, just
+  // like mergeServerArticles does for refreshed pages. The outbox still owns
+  // the operation and will be replayed independently of the tombstone.
+  if (hasPendingMutation(id)) return
+  if (articles.value.some(a => a.id === id)) {
+    articles.value = articles.value.filter(a => a.id !== id)
+  }
+  if (selected.value?.id === id) selected.value = null
+}
+
+function bulkTouchesCurrentList(bulk) {
+  if (bulk.subscription_id) return !selectedSub.value || selectedSub.value === bulk.subscription_id
+  if (bulk.folder_id) {
+    if (!selectedSub.value) return true
+    const sub = subs.value.find(s => s.id === selectedSub.value)
+    return sub?.folder_id === bulk.folder_id
+  }
+  return true
+}
+
+async function applyChangePage(page) {
+  let needsReload = false
+  let changed = false
+  for (const change of page.changes || []) {
+    if (!change || !change.type) continue
+    const id = change.id || change.article?.id || change.state?.article_id
+
+    if (change.type === 'article') {
+      changed = true
+      if (change.op === 'delete' || !change.article) {
+        removeArticle(id)
+        continue
+      }
+      const old = articles.value.find(a => a.id === id)
+      if (!old) {
+        // The new article may match the current filter, but merging it directly
+        // could also leak an item from another subscription/search result.
+        needsReload = true
+        continue
+      }
+      if (hasPendingMutation(id)) {
+        replaceArticle(id, {
+          ...change.article,
+          is_read: old.is_read,
+          is_starred: old.is_starred,
+          state_version: old.state_version,
+          pending_read: old.pending_read,
+          pending_starred: old.pending_starred
+        })
+      } else {
+        replaceArticle(id, change.article)
+      }
+      continue
+    }
+
+    if (change.type === 'article_state') {
+      const st = change.state
+      if (!st || !st.article_id) continue
+      const old = articles.value.find(a => a.id === st.article_id)
+      if (!old) {
+        if (selected.value?.id === st.article_id && !hasPendingMutation(st.article_id)) {
+          selected.value.is_read = st.is_read
+          selected.value.is_starred = st.is_starred
+          selected.value.state_version = st.version
+        }
+        // The article may have just entered the active unread/starred list
+        // (or been restored from hidden retention); refetch authoritatively.
+        needsReload = true
+        continue
+      }
+      changed = true
+      if (hasPendingMutation(st.article_id)) continue
+      replaceArticle(st.article_id, {
+        ...old,
+        is_read: st.is_read,
+        is_starred: st.is_starred,
+        state_version: st.version
+      })
+      if ((stateFilter.value === 'unread' && st.is_read) ||
+          (stateFilter.value === 'starred' && !st.is_starred)) {
+        needsReload = true
+      }
+      continue
+    }
+
+    if (change.type === 'bulk_article_state') {
+      changed = true
+      if (change.bulk && bulkTouchesCurrentList(change.bulk)) needsReload = true
+      continue
+    }
+
+    if (change.type === 'subscription') {
+      changed = true
+      if (change.op === 'delete' || !change.subscription) {
+        subs.value = subs.value.filter(s => s.id !== id)
+        if (selectedSub.value === id) {
+          selectedSub.value = ''
+          selected.value = null
+          needsReload = true
+        }
+      } else {
+        const index = subs.value.findIndex(s => s.id === id)
+        if (index >= 0) {
+          const items = [...subs.value]
+          items[index] = { ...items[index], ...change.subscription }
+          subs.value = items
+        } else {
+          subs.value = [...subs.value, change.subscription]
+        }
+      }
+      continue
+    }
+
+    if (change.type === 'folder') {
+      changed = true
+      if (change.op === 'delete' || !change.folder) {
+        folders.value = folders.value.filter(f => f.id !== id)
+      } else {
+        const index = folders.value.findIndex(f => f.id === id)
+        if (index >= 0) {
+          const items = [...folders.value]
+          items[index] = { ...items[index], ...change.folder }
+          folders.value = items
+        } else {
+          folders.value = [...folders.value, change.folder]
+        }
+      }
+    }
+  }
+
+  if (changed) saveArticleCache()
+  if (needsReload) return loadArticles()
+  return true
+}
+
+async function resetFromSync(generation) {
+  const ok = await loadAll()
+  if (!ok || generation !== authGeneration || !user.value) return false
+  // The article page's server_seq is captured by the same read as the visible
+  // list. Starting changes there closes the gap between full reload and status.
+  syncSeq = fullListServerSeq
+  syncCursorKnown = true
+  saveSyncCursor()
+  return true
+}
+
+// Serialised, non-long-polling catch-up. Each visibility/login trigger shares
+// an in-flight pull; auth generation prevents a previous account's response
+// from touching the next account's state.
+function syncChanges() {
+  if (!user.value || disposed || syncPromise) return syncPromise || Promise.resolve()
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) return Promise.resolve()
+  const generation = authGeneration
+  const uid = user.value.id
+  if (syncUserId !== uid) {
+    syncUserId = uid
+    const stored = readSyncCursor(uid)
+    syncSeq = stored ?? 0
+    syncCursorKnown = stored !== null
+    articleServerSeq = 0
+  }
+
+  const promise = (async () => {
+    try {
+      let currentSeq = null
+      let oldestRetained = 1
+      try {
+        const status = await api('/sync/status')
+        if (generation !== authGeneration || !user.value) return
+        currentSeq = seqValue(status.current_seq)
+        oldestRetained = seqValue(status.oldest_retained_seq, 1)
+      } catch (e) {
+        if (e.status === 401) throw e
+        // changes remains authoritative; status is only an early reset hint.
+      }
+
+      if (!syncCursorKnown) {
+        // loadAll just read a fresh first page; its server_seq is a safe
+        // baseline, and changes after that seq close the list-vs-status race.
+        syncSeq = fullListServerSeq || articleServerSeq
+        syncCursorKnown = true
+        saveSyncCursor()
+      }
+      if ((currentSeq !== null && syncSeq > currentSeq) || syncSeq < oldestRetained - 1) {
+        const reset = await resetFromSync(generation)
+        if (!reset) return
+      }
+
+      let didReset = false
+      while (generation === authGeneration && user.value) {
+        const since = syncSeq
+        let page
+        try {
+          page = await api('/sync/changes?' + new URLSearchParams({
+            since_seq: String(since),
+            limit: '200'
+          }).toString())
+        } catch (e) {
+          if ((e.status === 409 || e.status === 410) && !didReset) {
+            didReset = true
+            const reset = await resetFromSync(generation)
+            if (!reset) return
+            continue
+          }
+          throw e
+        }
+        if (generation !== authGeneration || !user.value) return
+
+        const applied = await applyChangePage(page)
+        if (generation !== authGeneration || !user.value || !applied) {
+          // A superseded/failed list reload must not acknowledge this page.
+          // Keep the old seq so a later visibility trigger replays it.
+          return
+        }
+
+        const changes = Array.isArray(page.changes) ? page.changes : []
+        const lastChangeSeq = changes.reduce((max, c) => Math.max(max, seqValue(c?.seq, since)), since)
+        const next = page.next_seq === undefined || page.next_seq === null
+          ? lastChangeSeq
+          : seqValue(page.next_seq, -1)
+        if (next < since || (page.has_more && next <= since)) {
+          throw new Error('sync returned a non-advancing cursor')
+        }
+        syncSeq = next
+        saveSyncCursor()
+        if (!page.has_more) break
+      }
+      offline.value = false
+    } catch (e) {
+      if (generation !== authGeneration || e.status === 401) return
+      // Background sync must not replace the reader or pop a blocking error.
+      // Network failures keep cached content and will be retried on visibility
+      // or the next online event; older servers without sync simply skip it.
+      if (!e.status) offline.value = true
+    } finally {
+      if (syncPromise === promise) syncPromise = null
+    }
+  })()
+  syncPromise = promise
+  return promise
 }
 
 async function login() {
@@ -146,12 +487,13 @@ async function login() {
       method: 'POST',
       body: JSON.stringify({ email: email.value, password: password.value })
     })
-    user.value = data.user
+    activateUser(data.user)
     authMode.value = 'login'
     view.value = 'articles'
     try { localStorage.setItem(userKey, JSON.stringify(data.user)) } catch { /* quota/privacy */ }
-    await loadAll()
+    const loaded = await loadAll()
     await flushOutbox()
+    if (loaded) await syncChanges()
   } catch (e) {
     error.value = e.message
   } finally {
@@ -181,12 +523,13 @@ async function loadMeta() {
 }
 
 function onAuthenticated(u) {
-  user.value = u
+  activateUser(u)
   needsSetup.value = false
   authMode.value = 'login'
   view.value = 'articles'
   try { localStorage.setItem(userKey, JSON.stringify(u)) } catch { /* quota/privacy */ }
-  loadAll().then(flushOutbox).catch(() => { /* offline cache stays */ })
+  loadAll().then(loaded => loaded ? flushOutbox().then(() => syncChanges()) : false)
+    .catch(() => { /* offline cache stays */ })
 }
 
 async function logout() {
@@ -195,34 +538,87 @@ async function logout() {
   } catch {
     // Session may already be revoked; local state is cleared regardless.
   }
-  user.value = null
+  clearSyncUser()
   view.value = 'articles'
+  selected.value = null
   try { localStorage.removeItem(userKey) } catch { /* privacy */ }
 }
 
 async function loadAll() {
+  const generation = ++loadAllSeq
   loading.value = true
   try {
+    // Capture the article page's server_seq before reading folders/subs.
+    // Changes replayed from that seq therefore cover the subscription reads
+    // as well as any updates between the two request groups.
+    const articlesCurrent = await loadArticles()
+    if (generation !== loadAllSeq || !user.value || !articlesCurrent) return false
+    fullListServerSeq = articleServerSeq
     const [f, s] = await Promise.all([api('/folders'), api('/subscriptions')])
+    if (generation !== loadAllSeq || !user.value) return false
     folders.value = f.items || []
     subs.value = s.items || []
-    await loadArticles()
     offline.value = false
+    return true
   } catch (e) {
-    offline.value = true
-    if (!articles.value.length) error.value = e.message
+    if (generation === loadAllSeq && user.value) {
+      offline.value = true
+      if (!articles.value.length) error.value = e.message
+    }
+    return false
   } finally {
-    loading.value = false
+    if (generation === loadAllSeq) loading.value = false
   }
 }
 
-async function loadArticles() {
+function articleParams(cursor = '') {
   const params = new URLSearchParams({ limit: '100', state: stateFilter.value })
   if (selectedSub.value) params.set('subscription_id', selectedSub.value)
-  if (query.value.trim().length >= 3) params.set('q', query.value.trim())
-  const data = await api('/articles?' + params.toString())
+  const q = query.value.trim()
+  if (q.length >= 3) params.set('q', q)
+  if (cursor) params.set('cursor', cursor)
+  return params
+}
+
+async function loadArticles() {
+  const generation = ++articleRequestSeq
+  articleCursor.value = ''
+  hasMoreArticles.value = false
+  loadingMore.value = false
+  let data
+  try {
+    data = await api('/articles?' + articleParams().toString())
+  } catch (e) {
+    if (generation !== articleRequestSeq) return false
+    throw e
+  }
+  if (generation !== articleRequestSeq || !user.value) return false
   articles.value = mergeServerArticles(data.items)
-  try { localStorage.setItem(cacheKey, JSON.stringify(articles.value)) } catch { /* quota/privacy */ }
+  articleServerSeq = seqValue(data.server_seq, articleServerSeq)
+  articleCursor.value = data.next_cursor || ''
+  hasMoreArticles.value = !!data.next_cursor
+  saveArticleCache()
+  return true
+}
+
+async function loadMoreArticles() {
+  const cursor = articleCursor.value
+  if (!cursor || loadingMore.value || !hasMoreArticles.value) return
+  const generation = articleRequestSeq
+  loadingMore.value = true
+  error.value = ''
+  try {
+    const data = await api('/articles?' + articleParams(cursor).toString())
+    if (generation !== articleRequestSeq || !user.value) return
+    articles.value = mergeServerArticles(data.items, true)
+    articleCursor.value = data.next_cursor || ''
+    hasMoreArticles.value = !!data.next_cursor
+    saveArticleCache()
+  } catch (e) {
+    if (generation === articleRequestSeq && user.value) error.value = e.message
+  } finally {
+    if (generation === articleRequestSeq) loadingMore.value = false
+  }
 }
 
 function useCache() {
@@ -253,6 +649,12 @@ async function setFilter(next) {
 
 function onSearchInput() {
   clearTimeout(searchTimer)
+  // Invalidate immediately: a response already in flight must not populate the
+  // list (or expose its old cursor) during the debounce window.
+  articleRequestSeq++
+  articleCursor.value = ''
+  hasMoreArticles.value = false
+  loadingMore.value = false
   searchTimer = setTimeout(() => { loadArticles().catch(e => { error.value = e.message }) }, 300)
 }
 
@@ -407,11 +809,24 @@ onMounted(async () => {
   useCache()
   const cachedUser = localStorage.getItem(userKey)
   if (cachedUser) {
-    try { user.value = JSON.parse(cachedUser) } catch { /* ignore */ }
+    try {
+      const parsed = JSON.parse(cachedUser)
+      if (parsed?.id) activateUser(parsed)
+    } catch { /* ignore */ }
   }
-  window.addEventListener('online', () => { offline.value = false; flushOutbox() })
-  window.addEventListener('offline', () => { offline.value = true })
-  window.setInterval(() => { if (outboxQueue.value.length) flushOutbox() }, 10000)
+  onlineHandler = () => {
+    offline.value = false
+    flushOutbox()
+    if (user.value) syncChanges()
+  }
+  offlineHandler = () => { offline.value = true }
+  visibilityHandler = () => {
+    if (document.visibilityState === 'visible' && user.value) syncChanges()
+  }
+  window.addEventListener('online', onlineHandler)
+  window.addEventListener('offline', offlineHandler)
+  document.addEventListener('visibilitychange', visibilityHandler)
+  outboxTimer = window.setInterval(() => { if (outboxQueue.value.length) flushOutbox() }, 10000)
   try {
     const token = new URLSearchParams(window.location.search).get('token')
     if (token) resetToken.value = token
@@ -426,16 +841,30 @@ onMounted(async () => {
     return
   }
   try {
-    user.value = await api('/me')
-    try { localStorage.setItem(userKey, JSON.stringify(user.value)) } catch { /* quota/privacy */ }
+    const me = await api('/me')
+    activateUser(me)
+    try { localStorage.setItem(userKey, JSON.stringify(me)) } catch { /* quota/privacy */ }
     offline.value = false
-    await loadAll()
+    const loaded = await loadAll()
     await flushOutbox()
+    if (loaded) await syncChanges()
   } catch {
     if (user.value) {
       offline.value = true
     }
   }
+})
+
+onUnmounted(() => {
+  disposed = true
+  authGeneration++
+  articleRequestSeq++
+  loadAllSeq++
+  clearTimeout(searchTimer)
+  clearInterval(outboxTimer)
+  if (onlineHandler) window.removeEventListener('online', onlineHandler)
+  if (offlineHandler) window.removeEventListener('offline', offlineHandler)
+  if (visibilityHandler) document.removeEventListener('visibilitychange', visibilityHandler)
 })
 </script>
 
@@ -535,6 +964,15 @@ onMounted(async () => {
           <button class="star" type="button" :aria-label="a.is_starred ? '取消收藏' : '收藏'" :class="{ on: a.is_starred }" @click="toggleStar(a, $event)">★</button>
         </div>
       </article>
+      <button
+        v-if="hasMoreArticles"
+        class="load-more secondary"
+        type="button"
+        :disabled="loadingMore"
+        @click="loadMoreArticles"
+      >
+        {{ loadingMore ? '加载中…' : '加载更多' }}
+      </button>
     </section>
 
     <section v-if="view === 'articles'" class="reader" :class="{ open: !!selected }">
@@ -572,3 +1010,11 @@ onMounted(async () => {
     <p v-if="error" class="toast" @click="error = ''">{{ error }}</p>
   </div>
 </template>
+
+<style scoped>
+.load-more {
+  display: block;
+  width: calc(100% - var(--ds-space-8));
+  margin: var(--ds-space-4);
+}
+</style>

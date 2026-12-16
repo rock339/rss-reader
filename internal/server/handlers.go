@@ -12,10 +12,8 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
-	"rssreader/internal/feed"
 	"rssreader/internal/store"
 )
 
@@ -402,19 +400,6 @@ func (s *Server) handleRefreshSubscription(w http.ResponseWriter, r *http.Reques
 		s.fail(w, r, err)
 		return
 	}
-	if !s.startBackground(func(ctx context.Context) {
-		n, err := s.refreshSubscription(ctx, u.ID, id)
-		if err != nil {
-			_ = s.store.FinishJob(job.ID, "failed", nil, err.Error())
-		} else {
-			_ = s.store.FinishJob(job.ID, "done", map[string]any{"updated": n}, "")
-		}
-		s.notify.Notify(u.ID)
-	}) {
-		_ = s.store.FinishJob(job.ID, "failed", nil, "server is shutting down")
-		writeProblem(w, r, http.StatusServiceUnavailable, "shutting_down", "server is shutting down", nil)
-		return
-	}
 	writeJSON(w, http.StatusAccepted, jobView(job))
 }
 
@@ -641,7 +626,7 @@ func (s *Server) handleMarkAllRead(w http.ResponseWriter, r *http.Request) {
 	var job store.Job
 	rec, replayed, err := s.store.WithIdempotency(u.ID, key, hash, func(tx *sql.Tx) (int, []byte, error) {
 		var err error
-		job, err = s.store.CreateJobTx(tx, u.ID, "mark_all_read", map[string]any{"folder_id": req.FolderID, "subscription_id": req.SubscriptionID})
+		job, err = s.store.CreateJobTx(tx, u.ID, "mark_all_read", map[string]any{"folder_id": req.FolderID, "subscription_id": req.SubscriptionID, "before": before})
 		if err != nil {
 			return 0, nil, err
 		}
@@ -657,14 +642,7 @@ func (s *Server) handleMarkAllRead(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if replayed {
-		if current, err := s.store.GetJob(u.ID, jobIDFromResponse(rec.Body)); err == nil && current.Status == "queued" {
-			s.scheduleMarkAllRead(u.ID, current.ID, req.FolderID, req.SubscriptionID, before)
-		}
 		writeIdempotentResponse(w, rec, true)
-		return
-	}
-	if !s.scheduleMarkAllRead(u.ID, job.ID, req.FolderID, req.SubscriptionID, before) {
-		writeProblem(w, r, http.StatusServiceUnavailable, "shutting_down", "server is shutting down", nil)
 		return
 	}
 	writeIdempotentResponse(w, rec, false)
@@ -676,38 +654,6 @@ func jobIDFromResponse(body []byte) string {
 	}
 	_ = json.Unmarshal(body, &view)
 	return view.ID
-}
-
-// scheduleMarkAllRead serializes duplicate scheduling for the same job. The
-// job row remains the durable record; this lock only prevents two retries in
-// one process from executing the same queued work concurrently.
-func (s *Server) scheduleMarkAllRead(userID, jobID string, folderID, subscriptionID *string, before time.Time) bool {
-	lock, _ := s.jobMu.LoadOrStore(jobID, &sync.Mutex{})
-	mu := lock.(*sync.Mutex)
-	if !mu.TryLock() {
-		return true
-	}
-	if !s.beginWork() {
-		mu.Unlock()
-		_ = s.store.FinishJob(jobID, "failed", nil, "server is shutting down")
-		return false
-	}
-	go func() {
-		defer s.background.Done()
-		defer mu.Unlock()
-		current, err := s.store.GetJob(userID, jobID)
-		if err != nil || current.Status != "queued" {
-			return
-		}
-		b, seq, err := s.store.MarkAllRead(userID, folderID, subscriptionID, before)
-		if err != nil {
-			_ = s.store.FinishJob(jobID, "failed", nil, err.Error())
-		} else {
-			_ = s.store.FinishJob(jobID, "done", map[string]any{"bulk": b, "seq": seq}, "")
-			s.notify.Notify(userID)
-		}
-	}()
-	return true
 }
 
 func (s *Server) handleArticleAssets(w http.ResponseWriter, r *http.Request) {
@@ -734,30 +680,6 @@ func (s *Server) handleFulltext(w http.ResponseWriter, r *http.Request) {
 	job, err := s.store.CreateJob(u.ID, "fulltext", map[string]any{"article_id": articleID})
 	if err != nil {
 		s.fail(w, r, err)
-		return
-	}
-	if !s.startBackground(func(ctx context.Context) {
-		fulltextCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
-		defer cancel()
-		raw, _, err := s.fetcher.FetchPage(fulltextCtx, article.URL)
-		if err == nil {
-			var ft feed.Fulltext
-			ft, err = feed.ExtractFulltext(raw, article.URL)
-			if err == nil {
-				var updated store.Article
-				updated, err = s.store.SetFulltext(u.ID, articleID, ft.Title, ft.HTML, ft.Text)
-				if err == nil {
-					_ = s.store.FinishJob(job.ID, "done", map[string]any{"article_id": articleID, "content_version": updated.ContentVersion}, "")
-					s.notify.Notify(u.ID)
-					return
-				}
-			}
-		}
-		_ = s.store.FinishJob(job.ID, "failed", nil, err.Error())
-		s.notify.Notify(u.ID)
-	}) {
-		_ = s.store.FinishJob(job.ID, "failed", nil, "server is shutting down")
-		writeProblem(w, r, http.StatusServiceUnavailable, "shutting_down", "server is shutting down", nil)
 		return
 	}
 	writeJSON(w, http.StatusAccepted, jobView(job))
@@ -813,9 +735,21 @@ func (s *Server) handleChanges(w http.ResponseWriter, r *http.Request) {
 			writeProblem(w, r, http.StatusTooManyRequests, "too_many_waiters", "too many concurrent long polls", nil)
 			return
 		}
-		s.notify.Wait(r.Context(), u.ID, time.Duration(wait)*time.Second)
-		s.releaseWaiter(u.ID)
+		ch, ok := s.notify.Register(u.ID)
+		if !ok {
+			s.releaseWaiter(u.ID)
+			writeProblem(w, r, http.StatusServiceUnavailable, "shutting_down", "server is shutting down", nil)
+			return
+		}
+		// Recheck after registration so a commit in the query/register gap is
+		// observed immediately rather than delaying up to the wait timeout.
 		page, err = s.store.Changes(u.ID, since, limit)
+		if err == nil && len(page.Changes) == 0 && !page.HasMore {
+			s.notify.Wait(r.Context(), ch, time.Duration(wait)*time.Second)
+			page, err = s.store.Changes(u.ID, since, limit)
+		}
+		s.notify.Unregister(u.ID, ch)
+		s.releaseWaiter(u.ID)
 		if err != nil {
 			s.fail(w, r, err)
 			return

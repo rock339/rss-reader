@@ -73,7 +73,6 @@ type Server struct {
 	admin        store.User
 	sourceMu     sync.Map
 	assetMu      sync.Map
-	jobMu        sync.Map
 	waitMu       sync.Mutex
 	waiters      map[string]int
 	lifecycleMu  sync.Mutex
@@ -139,6 +138,9 @@ func New(cfg Config) (*Server, error) {
 		cancel:       cancel,
 	}
 	s.routes()
+	for i := 0; i < 2; i++ {
+		s.startBackground(s.jobWorker)
+	}
 	return s, nil
 }
 
@@ -150,7 +152,12 @@ func (s *Server) Close() error {
 		s.notify.Close()
 		s.lifecycleMu.Unlock()
 		s.background.Wait()
-		s.closeErr = s.store.Close()
+		if err := s.store.RequeueRunningJobs(); err != nil && s.closeErr == nil {
+			s.closeErr = err
+		}
+		if err := s.store.Close(); err != nil && s.closeErr == nil {
+			s.closeErr = err
+		}
 	})
 	return s.closeErr
 }

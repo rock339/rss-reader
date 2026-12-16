@@ -109,6 +109,31 @@ func TestWebSubSubscribeVerifyAndPush(t *testing.T) {
 	req.Header.Set("Content-Type", "application/rss+xml")
 	req.Header.Set("X-Hub-Signature", "sha256="+sig)
 	req.Header.Set("Link", "<"+site.URL+"/feed.xml>; rel=\"self\"")
+	// Force the article transaction to fail. The first delivery must not be
+	// recorded as successfully processed.
+	if _, err := app.store.DB().Exec(`CREATE TRIGGER fail_w2_insert BEFORE INSERT ON articles
+		WHEN NEW.title='Two' BEGIN SELECT RAISE(ABORT, 'forced article failure'); END`); err != nil {
+		t.Fatal(err)
+	}
+	failed, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	closeBody(t, failed.Body)
+	if failed.StatusCode != http.StatusInternalServerError {
+		t.Fatalf("failed push status %d", failed.StatusCode)
+	}
+	accepted, err := app.store.HasAcceptedWebSubDelivery(w.ID, sha256HexBytes([]byte(push)))
+	if err != nil || accepted {
+		t.Fatalf("failed delivery marked accepted: %v %v", accepted, err)
+	}
+	if _, err := app.store.DB().Exec(`DROP TRIGGER fail_w2_insert`); err != nil {
+		t.Fatal(err)
+	}
+	req, _ = http.NewRequest("POST", ts.URL+"/api/v1/websub/callback", strings.NewReader(push))
+	req.Header.Set("Content-Type", "application/rss+xml")
+	req.Header.Set("X-Hub-Signature", "sha256="+sig)
+	req.Header.Set("Link", "<"+site.URL+"/feed.xml>; rel=\"self\"")
 	pres, err := http.DefaultClient.Do(req)
 	if err != nil {
 		t.Fatal(err)

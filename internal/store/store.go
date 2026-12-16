@@ -878,6 +878,10 @@ func (s *Store) DeleteFolder(userID, id string) error {
 		}
 		subIDs = append(subIDs, sid)
 	}
+	if err := rows.Err(); err != nil {
+		closeRows(rows)
+		return err
+	}
 	closeRows(rows)
 	if _, err := tx.Exec(`UPDATE subscriptions SET folder_id=NULL,updated_at=?,version=version+1 WHERE user_id=? AND folder_id=? AND deleted_at IS NULL`, now, userID, id); err != nil {
 		return err

@@ -112,6 +112,13 @@ type Job struct {
 	Error      string          `json:"error,omitempty"`
 }
 
+type ClaimedJob struct {
+	Job
+	UserID   string
+	Payload  json.RawMessage
+	Attempts int
+}
+
 func (s *Store) CreateJob(userID, kind string, payload any) (Job, error) {
 	tx, err := s.db.Begin()
 	if err != nil {
@@ -144,18 +151,107 @@ func (s *Store) CreateJobTx(tx *sql.Tx, userID, kind string, payload any) (Job, 
 	return j, err
 }
 
-func (s *Store) FinishJob(id, status string, result any, errText string) error {
+func (s *Store) FinishJob(id string, attempt int, status string, result any, errText string) (bool, error) {
 	now := unix(s.now())
 	var raw any
 	if result != nil {
 		b, err := json.Marshal(result)
 		if err != nil {
-			return err
+			return false, err
 		}
 		raw = string(b)
 	}
-	_, err := s.db.Exec(`UPDATE jobs SET status=?,result=?,last_error=?,updated_at=?,finished_at=? WHERE id=?`,
-		status, raw, nullIfEmpty(errText), now, now, id)
+	res, err := s.db.Exec(`UPDATE jobs SET status=?,result=?,last_error=?,updated_at=?,finished_at=?,locked_until=NULL
+		WHERE id=? AND status='running' AND attempts=?`,
+		status, raw, nullIfEmpty(errText), now, now, id, attempt)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n == 1, err
+}
+
+// ClaimNextJob atomically leases one due job. Expired running jobs are retried
+// too, so a process crash cannot leave durable work stuck forever.
+func (s *Store) ClaimNextJob(lease time.Duration) (ClaimedJob, bool, error) {
+	now := unix(s.now())
+	tx, err := s.db.Begin()
+	if err != nil {
+		return ClaimedJob{}, false, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	var id string
+	err = tx.QueryRow(`SELECT id FROM jobs
+		WHERE (status='queued' AND run_at<=?) OR (status='running' AND locked_until IS NOT NULL AND locked_until<=?)
+		ORDER BY created_at LIMIT 1`, now, now).Scan(&id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ClaimedJob{}, false, nil
+	}
+	if err != nil {
+		return ClaimedJob{}, false, err
+	}
+	res, err := tx.Exec(`UPDATE jobs SET status='running',attempts=attempts+1,locked_until=?,updated_at=?,
+		last_error=CASE WHEN status='running' THEN 'previous worker lease expired' ELSE last_error END
+		WHERE id=? AND ((status='queued' AND run_at<=?) OR (status='running' AND locked_until<=?))`,
+		now+int64(lease/time.Second), now, id, now, now)
+	if err != nil {
+		return ClaimedJob{}, false, err
+	}
+	n, err := res.RowsAffected()
+	if err != nil || n != 1 {
+		return ClaimedJob{}, false, err
+	}
+	var j ClaimedJob
+	var created, updated int64
+	var payload string
+	err = tx.QueryRow(`SELECT id,user_id,kind,payload,status,attempts,created_at,updated_at FROM jobs WHERE id=?`, id).
+		Scan(&j.ID, &j.UserID, &j.Kind, &payload, &j.Status, &j.Attempts, &created, &updated)
+	if err != nil {
+		return ClaimedJob{}, false, err
+	}
+	j.Payload = json.RawMessage(payload)
+	j.CreatedAt, j.UpdatedAt = fromUnix(created), fromUnix(updated)
+	if err := tx.Commit(); err != nil {
+		return ClaimedJob{}, false, err
+	}
+	return j, true, nil
+}
+
+// TouchJobLease extends a running job's lease.
+func (s *Store) TouchJobLease(id string, attempt int, lease time.Duration) (bool, error) {
+	now := unix(s.now())
+	res, err := s.db.Exec(`UPDATE jobs SET locked_until=?,updated_at=? WHERE id=? AND status='running' AND attempts=?`,
+		now+int64(lease/time.Second), now, id, attempt)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n == 1, err
+}
+
+// RetryJob requeues a failed attempt unless all attempts were consumed.
+func (s *Store) RetryJob(id string, attempt int, errText string, delay time.Duration) (bool, error) {
+	now := unix(s.now())
+	var status string
+	err := s.db.QueryRow(`UPDATE jobs SET status=CASE WHEN attempts>=max_attempts THEN 'dead' ELSE 'queued' END,
+		run_at=?,locked_until=NULL,last_error=?,updated_at=?,
+		finished_at=CASE WHEN attempts>=max_attempts THEN ? ELSE NULL END WHERE id=? AND status='running' AND attempts=?
+		RETURNING status`,
+		now+int64(delay/time.Second), nullIfEmpty(errText), now, now, id, attempt).Scan(&status)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return status == "queued", nil
+}
+
+// RequeueRunningJobs releases leases left by workers during graceful
+// shutdown. This database supports a single writer/instance; expired leases
+// are the multi-process recovery mechanism.
+func (s *Store) RequeueRunningJobs() error {
+	_, err := s.db.Exec(`UPDATE jobs SET status='queued',locked_until=NULL,updated_at=? WHERE status='running'`, unix(s.now()))
 	return err
 }
 
