@@ -120,7 +120,7 @@ func (s *Server) fetchSource(ctx context.Context, sourceID string) (int, error) 
 	}
 	_ = s.store.SetSourceWebSub(src.ID, res.HubURL, res.SelfURL)
 	if res.HubURL != "" {
-		go s.ensureWebSub(context.Background(), src.ID)
+		s.startBackground(func(ctx context.Context) { s.ensureWebSub(ctx, src.ID) })
 	}
 	// A user can subscribe to the same source more than once; refresh their
 	// counters once per user (scoped to this source) instead of once per
@@ -131,7 +131,9 @@ func (s *Server) fetchSource(ctx context.Context, sourceID string) (int, error) 
 			continue
 		}
 		refreshed[sub.UserID] = struct{}{}
-		_ = s.store.RefreshSubscriptionStatsForSource(sub.UserID, sourceID)
+		if _, err := s.store.EnforceUserPolicies(sub.UserID); err != nil {
+			slog.Warn("enforce retention", "user", sub.UserID, "error", err)
+		}
 		s.notify.Notify(sub.UserID)
 	}
 	return updated, nil

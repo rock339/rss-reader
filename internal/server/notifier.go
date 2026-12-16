@@ -12,10 +12,21 @@ import (
 type Notifier struct {
 	mu      sync.Mutex
 	waiters map[string]chan struct{}
+	closed  bool
 }
 
 func NewNotifier() *Notifier {
 	return &Notifier{waiters: make(map[string]chan struct{})}
+}
+
+func (n *Notifier) Close() {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	n.closed = true
+	for userID, ch := range n.waiters {
+		delete(n.waiters, userID)
+		close(ch)
+	}
 }
 
 func (n *Notifier) Notify(userID string) {
@@ -33,6 +44,10 @@ func (n *Notifier) Wait(ctx context.Context, userID string, d time.Duration) boo
 		return false
 	}
 	n.mu.Lock()
+	if n.closed {
+		n.mu.Unlock()
+		return false
+	}
 	ch := n.waiters[userID]
 	if ch == nil {
 		ch = make(chan struct{}, 1)

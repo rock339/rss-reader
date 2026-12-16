@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 
 	"rssreader/internal/store"
 )
@@ -22,7 +23,7 @@ func (s *Server) handleAsset(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	etag := `"` + rec.ETag + `"`
-	if match := r.Header.Get("If-None-Match"); match != "" && match == etag {
+	if match := r.Header.Get("If-None-Match"); match != "" && etagMatches(match, etag) {
 		w.Header().Set("ETag", etag)
 		w.WriteHeader(http.StatusNotModified)
 		return
@@ -53,11 +54,19 @@ func (s *Server) handleAsset(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("ETag", etag)
 	w.Header().Set("Content-Type", rec.ContentType)
 	w.Header().Set("Content-Disposition", "inline")
-	w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+	w.Header().Set("Cache-Control", "private, max-age=31536000, immutable")
 	http.ServeContent(w, r, rec.ID, info.ModTime().UTC(), f)
 }
 
 func (s *Server) materializeAsset(ctx context.Context, rec store.AssetRecord) (store.AssetRecord, error) {
+	lock, _ := s.assetMu.LoadOrStore(rec.ID, &sync.Mutex{})
+	mu := lock.(*sync.Mutex)
+	mu.Lock()
+	defer mu.Unlock()
+	// Another request may have completed the download while waiting.
+	if fresh, err := s.store.AssetRecordByID(rec.ID); err == nil && fresh.StorageKey != "" {
+		return fresh, nil
+	}
 	if err := s.fetcher.ValidateURL(rec.OriginalURL); err != nil {
 		return rec, err
 	}
@@ -97,11 +106,23 @@ func (s *Server) materializeAsset(ctx context.Context, rec store.AssetRecord) (s
 	if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
 		return rec, err
 	}
-	tmp := full + ".part"
-	if err := os.WriteFile(tmp, body, 0o644); err != nil {
+	tmp, err := os.CreateTemp(filepath.Dir(full), "."+rec.ID+"-*.part")
+	if err != nil {
 		return rec, err
 	}
-	if err := os.Rename(tmp, full); err != nil {
+	tmpName := tmp.Name()
+	defer func() { _ = os.Remove(tmpName) }()
+	if _, err := tmp.Write(body); err != nil {
+		_ = tmp.Close()
+		return rec, err
+	}
+	if err := tmp.Close(); err != nil {
+		return rec, err
+	}
+	if err := os.Chmod(tmpName, 0o644); err != nil {
+		return rec, err
+	}
+	if err := os.Rename(tmpName, full); err != nil {
 		return rec, err
 	}
 	if err := s.store.SaveAssetBytes(rec.ID, rel, ct, int64(len(body))); err != nil {

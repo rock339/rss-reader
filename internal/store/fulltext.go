@@ -25,7 +25,7 @@ func (s *Store) SetFulltext(userID, articleID, title, html, text string) (Articl
 	err = tx.QueryRow(`SELECT a.source_id,a.canonical_url,a.title FROM articles a
 		LEFT JOIN subscriptions s ON s.source_id=a.source_id AND s.user_id=? AND s.deleted_at IS NULL
 		LEFT JOIN user_article_states st ON st.user_id=? AND st.article_id=a.id
-		WHERE a.id=? AND a.deleted_at IS NULL AND (s.id IS NOT NULL OR st.is_starred=1)`,
+		WHERE a.id=? AND a.deleted_at IS NULL AND (s.id IS NOT NULL AND st.hidden_at IS NULL OR st.is_starred=1)`,
 		userID, userID, articleID).Scan(&sourceID, &pageURL, &currentTitle)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Article{}, ErrNotFound
@@ -60,7 +60,9 @@ func (s *Store) SetFulltext(userID, articleID, title, html, text string) (Articl
 	if err := s.updateFTS(tx, articleID, title, text); err != nil {
 		return Article{}, err
 	}
-	rows, err := tx.Query(`SELECT user_id FROM subscriptions WHERE source_id=? AND deleted_at IS NULL AND paused=0`, sourceID)
+	rows, err := tx.Query(`SELECT u.id FROM users u
+		WHERE EXISTS (SELECT 1 FROM subscriptions s WHERE s.user_id=u.id AND s.source_id=? AND s.deleted_at IS NULL AND s.paused=0)
+		   OR EXISTS (SELECT 1 FROM user_article_states st WHERE st.user_id=u.id AND st.article_id=? AND st.is_starred=1)`, sourceID, articleID)
 	if err != nil {
 		return Article{}, err
 	}
@@ -68,12 +70,16 @@ func (s *Store) SetFulltext(userID, articleID, title, html, text string) (Articl
 	for rows.Next() {
 		var u string
 		if err := rows.Scan(&u); err != nil {
-			_ = rows.Close() // the scan error is the failure we report
+			closeRows(rows)
 			return Article{}, err
 		}
 		users = append(users, u)
 	}
-	_ = rows.Close() // read-only cursor; close errors cannot change the result
+	if err := rows.Err(); err != nil {
+		closeRows(rows)
+		return Article{}, err
+	}
+	closeRows(rows)
 	for _, u := range users {
 		if err := s.emit(tx, u, "article", articleID, "upsert", now); err != nil {
 			return Article{}, err

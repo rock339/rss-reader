@@ -3,13 +3,16 @@ package server
 import (
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"rssreader/internal/feed"
@@ -130,10 +133,25 @@ func (s *Server) handleCreateToken(w http.ResponseWriter, r *http.Request) {
 		writeProblem(w, r, http.StatusUnprocessableEntity, "validation_failed", "name is required", nil)
 		return
 	}
-	scopes := strings.Join(req.Scopes, " ")
-	if scopes == "" {
-		scopes = "read write"
+	if len(req.Scopes) == 0 {
+		req.Scopes = []string{"read", "write"}
 	}
+	allowedScopes := map[string]bool{"read": true, "write": true}
+	seen := make(map[string]bool)
+	for i, scope := range req.Scopes {
+		scope = strings.TrimSpace(scope)
+		if !allowedScopes[scope] {
+			writeProblem(w, r, http.StatusUnprocessableEntity, "validation_failed", "scopes must contain only read and write", nil)
+			return
+		}
+		if seen[scope] {
+			writeProblem(w, r, http.StatusUnprocessableEntity, "validation_failed", "scopes must not contain duplicates", nil)
+			return
+		}
+		seen[scope] = true
+		req.Scopes[i] = scope
+	}
+	scopes := strings.Join(req.Scopes, " ")
 	token, id, expires, err := s.store.CreateAPIToken(u.ID, req.Name, scopes, 180*24*time.Hour)
 	if err != nil {
 		s.fail(w, r, err)
@@ -172,7 +190,14 @@ func (s *Server) handleRevokeToken(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, http.StatusOK, userFrom(r))
+	u := userFrom(r)
+	used, err := s.store.UserUsage(u.ID)
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	u.Used = used
+	writeJSON(w, http.StatusOK, u)
 }
 
 type folderCreate struct {
@@ -254,17 +279,17 @@ type subscriptionCreate struct {
 	Title         string  `json:"title"`
 	TTLSeconds    int     `json:"ttl_seconds"`
 	Paused        bool    `json:"paused"`
-	RetentionDays int     `json:"retention_days"`
-	MaxArticles   int     `json:"max_articles"`
+	RetentionDays *int    `json:"retention_days"`
+	MaxArticles   *int    `json:"max_articles"`
 }
 
 type subscriptionUpdate struct {
-	FolderID      *string `json:"folder_id"`
-	Title         *string `json:"title"`
-	TTLSeconds    *int    `json:"ttl_seconds"`
-	Paused        *bool   `json:"paused"`
-	RetentionDays *int    `json:"retention_days"`
-	MaxArticles   *int    `json:"max_articles"`
+	FolderID      **string `json:"folder_id"`
+	Title         **string `json:"title"`
+	TTLSeconds    *int     `json:"ttl_seconds"`
+	Paused        *bool    `json:"paused"`
+	RetentionDays *int     `json:"retention_days"`
+	MaxArticles   *int     `json:"max_articles"`
 }
 
 func (s *Server) handleListSubscriptions(w http.ResponseWriter, r *http.Request) {
@@ -301,7 +326,9 @@ func (s *Server) handleCreateSubscription(w http.ResponseWriter, r *http.Request
 	}
 	u := userFrom(r)
 	s.notify.Notify(u.ID)
-	go func() { _, _ = s.refreshSubscription(context.Background(), u.ID, sub.ID) }()
+	s.startBackground(func(ctx context.Context) {
+		_, _ = s.refreshSubscription(ctx, u.ID, sub.ID)
+	})
 	writeJSON(w, http.StatusCreated, sub)
 }
 
@@ -325,24 +352,25 @@ func (s *Server) handleUpdateSubscription(w http.ResponseWriter, r *http.Request
 		return
 	}
 	p := store.UpdateSubscriptionParams{
+		FolderID: req.FolderID, Title: req.Title,
 		TTLSeconds: req.TTLSeconds, Paused: req.Paused, RetentionDays: req.RetentionDays,
 		MaxArticles: req.MaxArticles, Version: version,
 	}
-	if req.FolderID != nil {
-		v := *req.FolderID
-		var ptr *string
-		if v != "" {
-			ptr = &v
+	if req.FolderID != nil && *req.FolderID != nil {
+		v := strings.TrimSpace(**req.FolderID)
+		if v == "" {
+			*req.FolderID = nil
+		} else {
+			*req.FolderID = &v
 		}
-		p.FolderID = &ptr
 	}
-	if req.Title != nil {
-		v := strings.TrimSpace(*req.Title)
-		var ptr *string
-		if v != "" {
-			ptr = &v
+	if req.Title != nil && *req.Title != nil {
+		v := strings.TrimSpace(**req.Title)
+		if v == "" {
+			*req.Title = nil
+		} else {
+			*req.Title = &v
 		}
-		p.Title = &ptr
 	}
 	sub, err := s.store.UpdateSubscription(userFrom(r).ID, r.PathValue("subscription_id"), p)
 	if err != nil {
@@ -374,19 +402,27 @@ func (s *Server) handleRefreshSubscription(w http.ResponseWriter, r *http.Reques
 		s.fail(w, r, err)
 		return
 	}
-	go func() {
-		n, err := s.refreshSubscription(context.Background(), u.ID, id)
+	if !s.startBackground(func(ctx context.Context) {
+		n, err := s.refreshSubscription(ctx, u.ID, id)
 		if err != nil {
 			_ = s.store.FinishJob(job.ID, "failed", nil, err.Error())
 		} else {
 			_ = s.store.FinishJob(job.ID, "done", map[string]any{"updated": n}, "")
 		}
 		s.notify.Notify(u.ID)
-	}()
+	}) {
+		_ = s.store.FinishJob(job.ID, "failed", nil, "server is shutting down")
+		writeProblem(w, r, http.StatusServiceUnavailable, "shutting_down", "server is shutting down", nil)
+		return
+	}
 	writeJSON(w, http.StatusAccepted, jobView(job))
 }
 
 func (s *Server) handleListArticles(w http.ResponseWriter, r *http.Request) {
+	if err := parseQuery(r, "limit", "published_after", "published_before"); err != nil {
+		writeProblem(w, r, http.StatusBadRequest, "invalid_query", err.Error(), nil)
+		return
+	}
 	q := r.URL.Query()
 	f := store.ArticleFilter{
 		UserID:         userFrom(r).ID,
@@ -449,8 +485,12 @@ func (s *Server) handleGetArticle(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, r, err)
 		return
 	}
-	etag := `"` + a.ContentETag + `"`
-	if match := r.Header.Get("If-None-Match"); match != "" && match == etag {
+	folder := ""
+	if a.FolderID != nil {
+		folder = *a.FolderID
+	}
+	etag := fmt.Sprintf(`"%s-%d-%s"`, a.ContentETag, a.StateVersion, folder)
+	if match := r.Header.Get("If-None-Match"); match != "" && etagMatches(match, etag) {
 		w.Header().Set("ETag", etag)
 		w.WriteHeader(http.StatusNotModified)
 		return
@@ -477,33 +517,39 @@ func (s *Server) handleUpdateState(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	u := userFrom(r)
-	key := idempotencyKey(r, "state:"+req.MutationID)
-	hash := hashJSON(req)
-	if rec, ok, err := s.store.IdempotencyGet(u.ID, key); err != nil {
-		s.fail(w, r, err)
-		return
-	} else if ok {
-		if rec.RequestHash != hash {
-			writeProblem(w, r, http.StatusConflict, "idempotency_key_reused", "same key with a different request body", nil)
+	key := idempotencyKey(r, "state:"+r.PathValue("article_id")+":"+req.MutationID)
+	hash := hashJSON(map[string]any{"method": r.Method, "path": r.URL.Path, "body": req})
+	rec, replayed, err := s.store.WithIdempotency(u.ID, key, hash, func(tx *sql.Tx) (int, []byte, error) {
+		st, _, err := s.store.SetArticleStateTx(tx, u.ID, r.PathValue("article_id"), req.IsRead, req.IsStarred, unixNow())
+		if err != nil {
+			return 0, nil, err
+		}
+		body, err := json.Marshal(st)
+		return http.StatusOK, body, err
+	})
+	if err != nil {
+		if errors.Is(err, store.ErrIdempotencyConflict) {
+			writeProblem(w, r, http.StatusConflict, "idempotency_key_reused", "same key with a different request", nil)
 			return
 		}
-		w.Header().Set("Idempotency-Replayed", "true")
-		w.Header().Set("Content-Type", "application/json; charset=utf-8")
-		w.WriteHeader(rec.Code)
-		_, _ = w.Write(rec.Body)
-		return
-	}
-	st, _, err := s.store.SetArticleState(u.ID, r.PathValue("article_id"), req.IsRead, req.IsStarred)
-	if err != nil {
 		s.fail(w, r, err)
 		return
 	}
-	body, _ := json.Marshal(st)
-	s.notify.Notify(u.ID)
-	_ = s.store.IdempotencyPut(u.ID, key, hash, http.StatusOK, body)
+	if !replayed {
+		s.notify.Notify(u.ID)
+	}
+	writeIdempotentResponse(w, rec, replayed)
+}
+
+func unixNow() int64 { return time.Now().UTC().Unix() }
+
+func writeIdempotentResponse(w http.ResponseWriter, rec store.IdempotencyRecord, replayed bool) {
+	if replayed {
+		w.Header().Set("Idempotency-Replayed", "true")
+	}
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write(body)
+	w.WriteHeader(rec.Code)
+	_, _ = w.Write(rec.Body)
 }
 
 type batchStateRequest struct {
@@ -528,52 +574,45 @@ func (s *Server) handleBatchState(w http.ResponseWriter, r *http.Request) {
 	}
 	u := userFrom(r)
 	key := idempotencyKey(r, "batch:"+req.MutationID)
-	hash := hashJSON(req)
-	if rec, ok, err := s.store.IdempotencyGet(u.ID, key); err != nil {
-		s.fail(w, r, err)
-		return
-	} else if ok {
-		if rec.RequestHash != hash {
-			writeProblem(w, r, http.StatusConflict, "idempotency_key_reused", "same key with a different request body", nil)
+	hash := hashJSON(map[string]any{"method": r.Method, "path": r.URL.Path, "body": req})
+	rec, replayed, err := s.store.WithIdempotency(u.ID, key, hash, func(tx *sql.Tx) (int, []byte, error) {
+		inputs := make([]store.StateInput, 0, len(req.Items))
+		for _, item := range req.Items {
+			inputs = append(inputs, store.StateInput{ArticleID: item.ArticleID, IsRead: item.IsRead, IsStarred: item.IsStarred})
+		}
+		outcomes, maxSeq, err := s.store.SetArticleStatesTx(tx, u.ID, inputs, unixNow())
+		if err != nil {
+			return 0, nil, err
+		}
+		results := make([]map[string]any, 0, len(outcomes))
+		for i, outcome := range outcomes {
+			articleID := req.Items[i].ArticleID
+			if outcome.Err != nil {
+				code, title, status := "not_found", "Not found", http.StatusNotFound
+				if errors.Is(outcome.Err, store.ErrInvalid) {
+					code, title, status = "validation_failed", "Invalid item", http.StatusUnprocessableEntity
+				}
+				results = append(results, map[string]any{"article_id": articleID, "ok": false,
+					"error": map[string]any{"code": code, "title": title, "status": status}})
+				continue
+			}
+			results = append(results, map[string]any{"article_id": articleID, "ok": true, "state": outcome.State})
+		}
+		body, err := json.Marshal(map[string]any{"seq": maxSeq, "results": results})
+		return http.StatusOK, body, err
+	})
+	if err != nil {
+		if errors.Is(err, store.ErrIdempotencyConflict) {
+			writeProblem(w, r, http.StatusConflict, "idempotency_key_reused", "same key with a different request", nil)
 			return
 		}
-		w.Header().Set("Idempotency-Replayed", "true")
-		w.Header().Set("Content-Type", "application/json; charset=utf-8")
-		w.WriteHeader(rec.Code)
-		_, _ = w.Write(rec.Body)
-		return
-	}
-	// One transaction for the whole batch: the previous implementation opened a
-	// transaction per item (200 items = 200 commits).
-	inputs := make([]store.StateInput, 0, len(req.Items))
-	for _, item := range req.Items {
-		inputs = append(inputs, store.StateInput{ArticleID: item.ArticleID, IsRead: item.IsRead, IsStarred: item.IsStarred})
-	}
-	outcomes, maxSeq, err := s.store.SetArticleStates(u.ID, inputs)
-	if err != nil {
 		s.fail(w, r, err)
 		return
 	}
-	results := make([]map[string]any, 0, len(outcomes))
-	for i, outcome := range outcomes {
-		articleID := req.Items[i].ArticleID
-		if outcome.Err != nil {
-			code, title, status := "not_found", "Not found", http.StatusNotFound
-			if errors.Is(outcome.Err, store.ErrInvalid) {
-				code, title, status = "validation_failed", "Invalid item", http.StatusUnprocessableEntity
-			}
-			results = append(results, map[string]any{"article_id": articleID, "ok": false,
-				"error": map[string]any{"code": code, "title": title, "status": status}})
-			continue
-		}
-		results = append(results, map[string]any{"article_id": articleID, "ok": true, "state": outcome.State})
+	if !replayed {
+		s.notify.Notify(u.ID)
 	}
-	body, _ := json.Marshal(map[string]any{"seq": maxSeq, "results": results})
-	s.notify.Notify(u.ID)
-	_ = s.store.IdempotencyPut(u.ID, key, hash, http.StatusOK, body)
-	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write(body)
+	writeIdempotentResponse(w, rec, replayed)
 }
 
 type markAllReadRequest struct {
@@ -597,21 +636,78 @@ func (s *Server) handleMarkAllRead(w http.ResponseWriter, r *http.Request) {
 	if req.Before != nil {
 		before = req.Before.UTC()
 	}
-	job, err := s.store.CreateJob(u.ID, "mark_all_read", map[string]any{"folder_id": req.FolderID, "subscription_id": req.SubscriptionID})
+	key := idempotencyKey(r, "mark-all-read:"+req.MutationID)
+	hash := hashJSON(map[string]any{"method": r.Method, "path": r.URL.Path, "body": req})
+	var job store.Job
+	rec, replayed, err := s.store.WithIdempotency(u.ID, key, hash, func(tx *sql.Tx) (int, []byte, error) {
+		var err error
+		job, err = s.store.CreateJobTx(tx, u.ID, "mark_all_read", map[string]any{"folder_id": req.FolderID, "subscription_id": req.SubscriptionID})
+		if err != nil {
+			return 0, nil, err
+		}
+		body, err := json.Marshal(jobView(job))
+		return http.StatusAccepted, body, err
+	})
 	if err != nil {
+		if errors.Is(err, store.ErrIdempotencyConflict) {
+			writeProblem(w, r, http.StatusConflict, "idempotency_key_reused", "same key with a different request", nil)
+			return
+		}
 		s.fail(w, r, err)
 		return
 	}
+	if replayed {
+		if current, err := s.store.GetJob(u.ID, jobIDFromResponse(rec.Body)); err == nil && current.Status == "queued" {
+			s.scheduleMarkAllRead(u.ID, current.ID, req.FolderID, req.SubscriptionID, before)
+		}
+		writeIdempotentResponse(w, rec, true)
+		return
+	}
+	if !s.scheduleMarkAllRead(u.ID, job.ID, req.FolderID, req.SubscriptionID, before) {
+		writeProblem(w, r, http.StatusServiceUnavailable, "shutting_down", "server is shutting down", nil)
+		return
+	}
+	writeIdempotentResponse(w, rec, false)
+}
+
+func jobIDFromResponse(body []byte) string {
+	var view struct {
+		ID string `json:"id"`
+	}
+	_ = json.Unmarshal(body, &view)
+	return view.ID
+}
+
+// scheduleMarkAllRead serializes duplicate scheduling for the same job. The
+// job row remains the durable record; this lock only prevents two retries in
+// one process from executing the same queued work concurrently.
+func (s *Server) scheduleMarkAllRead(userID, jobID string, folderID, subscriptionID *string, before time.Time) bool {
+	lock, _ := s.jobMu.LoadOrStore(jobID, &sync.Mutex{})
+	mu := lock.(*sync.Mutex)
+	if !mu.TryLock() {
+		return true
+	}
+	if !s.beginWork() {
+		mu.Unlock()
+		_ = s.store.FinishJob(jobID, "failed", nil, "server is shutting down")
+		return false
+	}
 	go func() {
-		b, seq, err := s.store.MarkAllRead(u.ID, req.FolderID, req.SubscriptionID, before)
+		defer s.background.Done()
+		defer mu.Unlock()
+		current, err := s.store.GetJob(userID, jobID)
+		if err != nil || current.Status != "queued" {
+			return
+		}
+		b, seq, err := s.store.MarkAllRead(userID, folderID, subscriptionID, before)
 		if err != nil {
-			_ = s.store.FinishJob(job.ID, "failed", nil, err.Error())
+			_ = s.store.FinishJob(jobID, "failed", nil, err.Error())
 		} else {
-			_ = s.store.FinishJob(job.ID, "done", map[string]any{"bulk": b, "seq": seq}, "")
-			s.notify.Notify(u.ID)
+			_ = s.store.FinishJob(jobID, "done", map[string]any{"bulk": b, "seq": seq}, "")
+			s.notify.Notify(userID)
 		}
 	}()
-	writeJSON(w, http.StatusAccepted, jobView(job))
+	return true
 }
 
 func (s *Server) handleArticleAssets(w http.ResponseWriter, r *http.Request) {
@@ -640,10 +736,10 @@ func (s *Server) handleFulltext(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, r, err)
 		return
 	}
-	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	if !s.startBackground(func(ctx context.Context) {
+		fulltextCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
 		defer cancel()
-		raw, _, err := s.fetcher.FetchPage(ctx, article.URL)
+		raw, _, err := s.fetcher.FetchPage(fulltextCtx, article.URL)
 		if err == nil {
 			var ft feed.Fulltext
 			ft, err = feed.ExtractFulltext(raw, article.URL)
@@ -659,7 +755,11 @@ func (s *Server) handleFulltext(w http.ResponseWriter, r *http.Request) {
 		}
 		_ = s.store.FinishJob(job.ID, "failed", nil, err.Error())
 		s.notify.Notify(u.ID)
-	}()
+	}) {
+		_ = s.store.FinishJob(job.ID, "failed", nil, "server is shutting down")
+		writeProblem(w, r, http.StatusServiceUnavailable, "shutting_down", "server is shutting down", nil)
+		return
+	}
 	writeJSON(w, http.StatusAccepted, jobView(job))
 }
 
@@ -684,6 +784,10 @@ func (s *Server) handleBootstrap(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleChanges(w http.ResponseWriter, r *http.Request) {
+	if err := parseQuery(r, "limit", "wait"); err != nil {
+		writeProblem(w, r, http.StatusBadRequest, "invalid_query", err.Error(), nil)
+		return
+	}
 	u := userFrom(r)
 	sinceRaw := r.URL.Query().Get("since_seq")
 	since, err := strconv.ParseInt(sinceRaw, 10, 64)

@@ -37,7 +37,7 @@ CREATE TABLE schema_migrations (
 ) STRICT;
 
 INSERT INTO schema_migrations(version, applied_at)
-VALUES (7, CAST(strftime('%s', 'now') AS INTEGER));
+VALUES (9, CAST(strftime('%s', 'now') AS INTEGER));
 
 -- ---------------------------------------------------------------------------
 -- Identity and tenancy
@@ -369,6 +369,7 @@ CREATE TABLE user_article_states (
     is_read     INTEGER NOT NULL DEFAULT 0 CHECK (is_read IN (0, 1)),
     is_starred  INTEGER NOT NULL DEFAULT 0 CHECK (is_starred IN (0, 1)),
     read_at     INTEGER,
+    hidden_at   INTEGER,
     version     INTEGER NOT NULL DEFAULT 1 CHECK (version >= 1),
     updated_at  INTEGER NOT NULL,
     PRIMARY KEY (user_id, article_id)
@@ -477,6 +478,16 @@ CREATE TABLE sync_snapshots (
 CREATE INDEX sync_snapshots_user_exp_idx
     ON sync_snapshots(user_id, expires_at);
 
+CREATE TABLE sync_snapshot_articles (
+    snapshot_id TEXT NOT NULL REFERENCES sync_snapshots(id) ON DELETE CASCADE,
+    article_id  TEXT NOT NULL,
+    sort_ts     INTEGER NOT NULL,
+    PRIMARY KEY (snapshot_id, article_id)
+) STRICT;
+
+CREATE INDEX sync_snapshot_articles_page_idx
+    ON sync_snapshot_articles(snapshot_id, sort_ts DESC, article_id DESC);
+
 CREATE TABLE idempotency_keys (
     user_id       TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
     key           TEXT NOT NULL,
@@ -513,6 +524,8 @@ CREATE UNIQUE INDEX websub_subscriptions_topic_uq
 
 CREATE INDEX websub_subscriptions_lease_idx
     ON websub_subscriptions(status, lease_expires_at);
+CREATE INDEX websub_subscriptions_topic_url_idx
+    ON websub_subscriptions(topic_url);
 
 CREATE TABLE websub_subscription_users (
     subscription_id TEXT NOT NULL REFERENCES websub_subscriptions(id) ON DELETE CASCADE,

@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -71,8 +72,17 @@ type Server struct {
 	mailer       Mailer
 	admin        store.User
 	sourceMu     sync.Map
+	assetMu      sync.Map
+	jobMu        sync.Map
 	waitMu       sync.Mutex
 	waiters      map[string]int
+	lifecycleMu  sync.Mutex
+	baseCtx      context.Context
+	cancel       context.CancelFunc
+	background   sync.WaitGroup
+	closing      bool
+	closeOnce    sync.Once
+	closeErr     error
 }
 
 func New(cfg Config) (*Server, error) {
@@ -112,6 +122,7 @@ func New(cfg Config) (*Server, error) {
 	if cfg.Mailer == nil {
 		cfg.Mailer = NewLogMailer()
 	}
+	ctx, cancel := context.WithCancel(context.Background())
 	s := &Server{
 		cfg:          cfg,
 		store:        st,
@@ -124,12 +135,47 @@ func New(cfg Config) (*Server, error) {
 		mailer:       cfg.Mailer,
 		admin:        admin,
 		waiters:      make(map[string]int),
+		baseCtx:      ctx,
+		cancel:       cancel,
 	}
 	s.routes()
 	return s, nil
 }
 
-func (s *Server) Close() error        { return s.store.Close() }
+func (s *Server) Close() error {
+	s.closeOnce.Do(func() {
+		s.lifecycleMu.Lock()
+		s.closing = true
+		s.cancel()
+		s.notify.Close()
+		s.lifecycleMu.Unlock()
+		s.background.Wait()
+		s.closeErr = s.store.Close()
+	})
+	return s.closeErr
+}
+
+func (s *Server) beginWork() bool {
+	s.lifecycleMu.Lock()
+	defer s.lifecycleMu.Unlock()
+	if s.closing || s.baseCtx.Err() != nil {
+		return false
+	}
+	s.background.Add(1)
+	return true
+}
+
+func (s *Server) startBackground(fn func(context.Context)) bool {
+	if !s.beginWork() {
+		return false
+	}
+	go func() {
+		defer s.background.Done()
+		fn(s.baseCtx)
+	}()
+	return true
+}
+
 func (s *Server) Store() *store.Store { return s.store }
 func (s *Server) AdminEmail() string  { return s.cfg.AdminEmail }
 
@@ -139,7 +185,15 @@ func (s *Server) FetchSource(ctx context.Context, sourceID string) (int, error) 
 	return s.fetchSource(ctx, sourceID)
 }
 func (s *Server) Handler() http.Handler {
-	return s.recoverer(s.requestID(s.accessLog(s.securityHeaders(s.rateLimit(s.mux)))))
+	h := s.recoverer(s.requestID(s.accessLog(s.securityHeaders(s.rateLimit(s.mux)))))
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !s.beginWork() {
+			writeProblem(w, r, http.StatusServiceUnavailable, "shutting_down", "server is shutting down", nil)
+			return
+		}
+		defer s.background.Done()
+		h.ServeHTTP(w, r)
+	})
 }
 
 func (s *Server) routes() {
@@ -238,10 +292,17 @@ func (s *Server) releaseWaiter(userID string) {
 }
 
 func (s *Server) Run(ctx context.Context) error {
-	go s.scheduler(ctx)
-	go s.maintenance(ctx)
-	go s.webSubLoop(ctx)
-	<-ctx.Done()
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	stop := context.AfterFunc(s.baseCtx, cancel)
+	defer stop()
+	s.startBackground(func(ctx context.Context) { s.scheduler(runCtx) })
+	s.startBackground(func(ctx context.Context) { s.maintenance(runCtx) })
+	s.startBackground(func(ctx context.Context) { s.webSubLoop(runCtx) })
+	select {
+	case <-ctx.Done():
+	case <-s.baseCtx.Done():
+	}
 	return nil
 }
 
@@ -263,6 +324,7 @@ const (
 type authMeta struct {
 	SessionID string
 	TokenID   string
+	Scopes    string
 	ViaCookie bool
 }
 
@@ -271,6 +333,10 @@ func (s *Server) auth(next http.HandlerFunc) http.HandlerFunc {
 		u, meta, err := s.authenticate(r)
 		if err != nil {
 			writeProblem(w, r, http.StatusUnauthorized, "unauthorized", "missing or invalid credentials", nil)
+			return
+		}
+		if meta.TokenID != "" && !tokenScopeAllows(meta.Scopes, r.Method) {
+			writeProblem(w, r, http.StatusForbidden, "insufficient_scope", "API token lacks the required scope", nil)
 			return
 		}
 		if meta.ViaCookie && isMutating(r.Method) && !s.sameOrigin(r) {
@@ -289,21 +355,21 @@ func (s *Server) authenticate(r *http.Request) (store.User, authMeta, error) {
 		if strings.HasPrefix(h, "GoogleLogin ") {
 			t := strings.TrimSpace(strings.TrimPrefix(h, "GoogleLogin "))
 			t = strings.TrimPrefix(t, "auth=")
-			u, tokenID, err := s.store.UserAndTokenByAPIToken(strings.TrimSpace(t))
-			return u, authMeta{TokenID: tokenID}, err
+			u, tokenID, scopes, err := s.store.UserAndTokenByAPIToken(strings.TrimSpace(t))
+			return u, authMeta{TokenID: tokenID, Scopes: scopes}, err
 		}
 		parts := strings.SplitN(h, " ", 2)
 		if len(parts) != 2 || !strings.EqualFold(parts[0], "Bearer") {
 			return store.User{}, authMeta{}, store.ErrNotFound
 		}
-		u, tokenID, err := s.store.UserAndTokenByAPIToken(strings.TrimSpace(parts[1]))
-		return u, authMeta{TokenID: tokenID}, err
+		u, tokenID, scopes, err := s.store.UserAndTokenByAPIToken(strings.TrimSpace(parts[1]))
+		return u, authMeta{TokenID: tokenID, Scopes: scopes}, err
 	}
 	if strings.HasSuffix(r.URL.Path, "/edit-tag") {
 		_ = r.ParseForm()
 		if t := r.FormValue("T"); t != "" {
-			u, tokenID, err := s.store.UserAndTokenByAPIToken(t)
-			return u, authMeta{TokenID: tokenID}, err
+			u, tokenID, scopes, err := s.store.UserAndTokenByAPIToken(t)
+			return u, authMeta{TokenID: tokenID, Scopes: scopes}, err
 		}
 	}
 	if c, err := r.Cookie("rss_session"); err == nil && c.Value != "" {
@@ -325,6 +391,39 @@ func userFrom(r *http.Request) store.User {
 
 func isMutating(method string) bool {
 	return method == http.MethodPost || method == http.MethodPatch || method == http.MethodPut || method == http.MethodDelete
+}
+
+func tokenScopeAllows(scopes, method string) bool {
+	set := make(map[string]bool)
+	for _, scope := range strings.Fields(scopes) {
+		set[scope] = true
+	}
+	// Tokens created before scope enforcement may have an empty legacy value;
+	// treat it as the historical read/write default.
+	if len(set) == 0 {
+		return true
+	}
+	required := "read"
+	if isMutating(method) {
+		required = "write"
+	}
+	return set[required]
+}
+
+func etagMatches(header, etag string) bool {
+	etag = strings.TrimSpace(etag)
+	for _, raw := range strings.Split(header, ",") {
+		candidate := strings.TrimSpace(raw)
+		if candidate == "*" {
+			return true
+		}
+		candidate = strings.TrimPrefix(candidate, "W/")
+		candidate = strings.TrimSpace(candidate)
+		if candidate == etag {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *Server) sameOrigin(r *http.Request) bool {
@@ -510,8 +609,8 @@ func intQuery(r *http.Request, key string, def, min, max int) int {
 	if v == "" {
 		return def
 	}
-	var n int
-	if _, err := fmt.Sscanf(v, "%d", &n); err != nil {
+	n, err := strconv.Atoi(v)
+	if err != nil {
 		return def
 	}
 	if n < min {
@@ -521,6 +620,29 @@ func intQuery(r *http.Request, key string, def, min, max int) int {
 		n = max
 	}
 	return n
+}
+
+// parseQuery validates all numeric/time filters before invoking handlers that
+// would otherwise interpret malformed input as "filter absent".
+func parseQuery(r *http.Request, values ...string) error {
+	q := r.URL.Query()
+	for _, key := range values {
+		v := q.Get(key)
+		if v == "" {
+			continue
+		}
+		switch key {
+		case "published_after", "published_before":
+			if _, err := time.Parse(time.RFC3339, v); err != nil {
+				return fmt.Errorf("%s must be RFC3339", key)
+			}
+		default:
+			if _, err := strconv.Atoi(v); err != nil {
+				return fmt.Errorf("%s must be an integer", key)
+			}
+		}
+	}
+	return nil
 }
 
 func timePtr(r *http.Request, key string) *time.Time {

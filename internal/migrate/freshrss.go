@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"html"
 	"io"
@@ -62,7 +63,7 @@ func FreshRSS(ctx context.Context, app *server.Server, path string, fetch bool) 
 			continue
 		}
 		f, err := app.Store().CreateFolder(u.ID, name, st.Folders)
-		if err != nil && err != store.ErrExists {
+		if err != nil && !errors.Is(err, store.ErrExists) {
 			closeQuietly(cats)
 			return st, err
 		}
@@ -70,7 +71,11 @@ func FreshRSS(ctx context.Context, app *server.Server, path string, fetch bool) 
 			folderByOld[oldID] = f.ID
 			st.Folders++
 		} else {
-			existing, _ := app.Store().ListFolders(u.ID)
+			existing, err := app.Store().ListFolders(u.ID)
+			if err != nil {
+				closeQuietly(cats)
+				return st, err
+			}
 			for _, x := range existing {
 				if x.Name == name {
 					folderByOld[oldID] = x.ID
@@ -78,6 +83,10 @@ func FreshRSS(ctx context.Context, app *server.Server, path string, fetch bool) 
 				}
 			}
 		}
+	}
+	if err := cats.Err(); err != nil {
+		closeQuietly(cats)
+		return st, fmt.Errorf("read FreshRSS categories: %w", err)
 	}
 	closeQuietly(cats)
 
@@ -108,7 +117,7 @@ func FreshRSS(ctx context.Context, app *server.Server, path string, fetch bool) 
 			folder = &fid
 		}
 		sub, err := app.Store().CreateSubscription(u.ID, store.CreateSubscriptionParams{URL: url, FolderID: folder, Title: name})
-		if err != nil && err != store.ErrExists {
+		if err != nil && !errors.Is(err, store.ErrExists) {
 			closeQuietly(feeds)
 			return st, fmt.Errorf("subscribe %s: %w", url, err)
 		}
@@ -117,15 +126,25 @@ func FreshRSS(ctx context.Context, app *server.Server, path string, fetch bool) 
 			sourceID = sub.SourceID
 			st.Subscriptions++
 		} else {
-			all, _ := app.Store().ListSubscriptions(u.ID)
+			all, err := app.Store().ListSubscriptions(u.ID)
+			if err != nil {
+				closeQuietly(feeds)
+				return st, err
+			}
+			canonical, canonicalErr := store.CanonicalURL(url)
 			for _, x := range all {
-				if x.URL == url {
+				xCanonical, xErr := store.CanonicalURL(x.URL)
+				if x.URL == url || (canonicalErr == nil && xErr == nil && xCanonical == canonical) {
 					sourceID = x.SourceID
 					break
 				}
 			}
 		}
 		list = append(list, oldFeed{id: id, url: url, sourceID: sourceID})
+	}
+	if err := feeds.Err(); err != nil {
+		closeQuietly(feeds)
+		return st, fmt.Errorf("read FreshRSS feeds: %w", err)
 	}
 	closeQuietly(feeds)
 
@@ -183,6 +202,10 @@ func FreshRSS(ctx context.Context, app *server.Server, path string, fetch bool) 
 			if fav != 0 {
 				st.Starred++
 			}
+		}
+		if err := rows.Err(); err != nil {
+			closeQuietly(rows)
+			return st, fmt.Errorf("read FreshRSS entries for feed %d: %w", f.id, err)
 		}
 		closeQuietly(rows)
 	}

@@ -3,9 +3,11 @@ package feed
 import (
 	"context"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -85,6 +87,133 @@ func TestValidateURLBlocksPrivate(t *testing.T) {
 	allow := NewFetcher(true)
 	if err := allow.ValidateURL("http://127.0.0.1/feed"); err != nil {
 		t.Fatalf("allow-private should pass: %v", err)
+	}
+}
+
+func newDialTestFeedServer(t *testing.T, requests *atomic.Int64) *httptest.Server {
+	t.Helper()
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if requests != nil {
+			requests.Add(1)
+		}
+		w.Header().Set("Content-Type", "application/rss+xml")
+		_, _ = w.Write([]byte(`<?xml version="1.0"?><rss version="2.0"><channel><title>T</title></channel></rss>`))
+	}))
+}
+
+func TestFetchPrivateURLAndAllowPrivate(t *testing.T) {
+	var requests atomic.Int64
+	srv := newDialTestFeedServer(t, &requests)
+	defer srv.Close()
+
+	blocked := NewFetcher(false)
+	if _, err := blocked.Fetch(context.Background(), Source{URL: srv.URL}); err == nil ||
+		!strings.Contains(err.Error(), "private address") {
+		t.Fatalf("private URL should be rejected, got %v", err)
+	}
+	if got := requests.Load(); got != 0 {
+		t.Fatalf("blocked private URL reached server %d times", got)
+	}
+
+	allowed := NewFetcher(true)
+	t.Cleanup(allowed.Client.CloseIdleConnections)
+	res, err := allowed.Fetch(context.Background(), Source{URL: srv.URL})
+	if err != nil {
+		t.Fatalf("AllowPrivate should fetch private URL: %v", err)
+	}
+	if res.Title != "T" || requests.Load() != 1 {
+		t.Fatalf("unexpected result title=%q requests=%d", res.Title, requests.Load())
+	}
+}
+
+func TestFetchDialChecksEveryResolvedIP(t *testing.T) {
+	tests := []struct {
+		name         string
+		allowPrivate bool
+		ips          []net.IP
+		wantErr      string
+		wantDialHost string
+	}{
+		{
+			name:         "public address",
+			ips:          []net.IP{net.ParseIP("8.8.8.8")},
+			wantDialHost: "8.8.8.8",
+		},
+		{
+			name:    "rebound loopback",
+			ips:     []net.IP{net.ParseIP("127.0.0.1")},
+			wantErr: "private address is not allowed",
+		},
+		{
+			name:    "one private candidate among public addresses",
+			ips:     []net.IP{net.ParseIP("8.8.8.8"), net.ParseIP("10.0.0.1")},
+			wantErr: "private address is not allowed",
+		},
+		{
+			name:         "allow private at dial time",
+			allowPrivate: true,
+			ips:          []net.IP{net.ParseIP("127.0.0.1")},
+			wantDialHost: "127.0.0.1",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := newDialTestFeedServer(t, nil)
+			defer srv.Close()
+			_, port, err := net.SplitHostPort(srv.Listener.Addr().String())
+			if err != nil {
+				t.Fatal(err)
+			}
+			// The URL itself is public, so ValidateURL performs no DNS and the
+			// request reaches the second resolution performed by dialChecked.
+			publicURL := "http://8.8.8.8:" + port + "/feed"
+
+			var dialedAddress string
+			f := newFetcher(
+				tc.allowPrivate,
+				func(ctx context.Context, host string) ([]net.IPAddr, error) {
+					ips := make([]net.IPAddr, 0, len(tc.ips))
+					for _, ip := range tc.ips {
+						ips = append(ips, net.IPAddr{IP: ip})
+					}
+					return ips, nil
+				},
+				func(ctx context.Context, network, address string) (net.Conn, error) {
+					dialedAddress = address
+					_, dialPort, err := net.SplitHostPort(address)
+					if err != nil {
+						return nil, err
+					}
+					// Only the test dialer redirects the validated public IP to
+					// the local server; no request goes to the real public IP.
+					target := net.JoinHostPort("127.0.0.1", dialPort)
+					return (&net.Dialer{}).DialContext(ctx, network, target)
+				},
+			)
+			t.Cleanup(f.Client.CloseIdleConnections)
+
+			res, err := f.Fetch(context.Background(), Source{URL: publicURL})
+			if tc.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("expected error containing %q, got %v", tc.wantErr, err)
+				}
+				if dialedAddress != "" {
+					t.Fatalf("dial attempted for rejected address %q", dialedAddress)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("fetch failed: %v", err)
+			}
+			if res.Title != "T" {
+				t.Fatalf("unexpected feed result: %+v", res)
+			}
+			wantAddress := net.JoinHostPort(tc.wantDialHost, port)
+			if dialedAddress != wantAddress {
+				t.Fatalf("dialed %q, want validated IP %q", dialedAddress, wantAddress)
+			}
+		})
 	}
 }
 

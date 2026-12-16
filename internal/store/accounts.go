@@ -207,6 +207,13 @@ func (s *Store) ListUsers(query, status, cursor string, limit int) ([]UserAccoun
 	if err := rows.Err(); err != nil {
 		return nil, "", err
 	}
+	for i := range out {
+		used, err := userUsageTx(s.db, out[i].ID)
+		if err != nil {
+			return nil, "", err
+		}
+		out[i].Used = used
+	}
 	next := ""
 	if len(out) > limit {
 		last := out[limit-1]
@@ -273,6 +280,23 @@ func (s *Store) UpdateUser(targetID string, up UserUpdate) (UserAccount, error) 
 		}
 		set = append(set, "quota_bytes=?")
 		args = append(args, *up.QuotaBytes)
+		if _, err := tx.Exec(`UPDATE users SET quota_bytes=? WHERE id=?`, *up.QuotaBytes, targetID); err != nil {
+			return UserAccount{}, err
+		}
+		hidden, hiddenIDs, err := applyQuotaTx(tx, targetID, *up.QuotaBytes, unix(s.now()))
+		if err != nil {
+			return UserAccount{}, err
+		}
+		if hidden > 0 {
+			for _, articleID := range hiddenIDs {
+				if err := s.emit(tx, targetID, "article", articleID, "delete", unix(s.now())); err != nil {
+					return UserAccount{}, err
+				}
+			}
+		}
+		if err := s.refreshAllSubscriptionStatsTx(tx, targetID, unix(s.now())); err != nil {
+			return UserAccount{}, err
+		}
 	}
 	args = append(args, targetID)
 	if _, err := tx.Exec(`UPDATE users SET `+strings.Join(set, ",")+` WHERE id=?`, args...); err != nil {
@@ -339,7 +363,15 @@ func (s *Store) userAccount(userID string) (UserAccount, error) {
 		return UserAccount{}, err
 	}
 	u.CreatedAt, u.UpdatedAt = fromUnix(created), fromUnix(updated)
+	u.Used, err = UserUsageFor(s.db, userID)
+	if err != nil {
+		return UserAccount{}, err
+	}
 	return u, nil
+}
+
+func UserUsageFor(q rowQuerier, userID string) (int64, error) {
+	return userUsageTx(q, userID)
 }
 
 // VerifyPassword checks the current password of an authenticated user.

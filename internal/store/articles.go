@@ -103,19 +103,11 @@ type UpsertResult struct {
 }
 
 func (s *Store) UpsertArticle(sourceID string, in ArticleInput) (UpsertResult, error) {
-	tx, err := s.db.Begin()
+	out, err := s.UpsertArticles(sourceID, []ArticleInput{in})
 	if err != nil {
 		return UpsertResult{}, err
 	}
-	defer func() { _ = tx.Rollback() }()
-	res, err := s.upsertArticleTx(tx, sourceID, in)
-	if err != nil {
-		return UpsertResult{}, err
-	}
-	if err := tx.Commit(); err != nil {
-		return UpsertResult{}, err
-	}
-	return res, nil
+	return out[0], nil
 }
 
 // UpsertArticles ingests a feed batch in one transaction. This is the hot path
@@ -130,12 +122,43 @@ func (s *Store) UpsertArticles(sourceID string, ins []ArticleInput) ([]UpsertRes
 	}
 	defer func() { _ = tx.Rollback() }()
 	out := make([]UpsertResult, 0, len(ins))
+	changed := false
 	for _, in := range ins {
 		res, err := s.upsertArticleTx(tx, sourceID, in)
 		if err != nil {
 			return nil, err
 		}
+		changed = changed || res.Created || res.Updated
 		out = append(out, res)
+	}
+	if changed {
+		if err := s.refreshSubscriptionStatsAt(tx, unix(s.now()), "", &sourceID); err != nil {
+			return nil, err
+		}
+		userRows, err := tx.Query(`SELECT user_id,id FROM subscriptions WHERE source_id=? AND deleted_at IS NULL`, sourceID)
+		if err != nil {
+			return nil, err
+		}
+		type userSub struct{ user, id string }
+		var affected []userSub
+		for userRows.Next() {
+			var x userSub
+			if err := userRows.Scan(&x.user, &x.id); err != nil {
+				closeRows(userRows)
+				return nil, err
+			}
+			affected = append(affected, x)
+		}
+		if err := userRows.Err(); err != nil {
+			closeRows(userRows)
+			return nil, err
+		}
+		closeRows(userRows)
+		for _, x := range affected {
+			if err := s.emit(tx, x.user, "subscription", x.id, "upsert", unix(s.now())); err != nil {
+				return nil, err
+			}
+		}
 	}
 	if err := tx.Commit(); err != nil {
 		return nil, err
@@ -155,17 +178,19 @@ func (s *Store) upsertArticleTx(tx *sql.Tx, sourceID string, in ArticleInput) (U
 
 	var err error
 	var id, oldHash, oldTitle, oldAuthor, oldURL string
+	var oldPublished int64
 	var oldVersion int
 	var deleted sql.NullInt64
-	err = tx.QueryRow(`SELECT id,content_hash,title,author,canonical_url,content_version,deleted_at FROM articles WHERE source_id=? AND guid_hash=?`, sourceID, guidHash).
-		Scan(&id, &oldHash, &oldTitle, &oldAuthor, &oldURL, &oldVersion, &deleted)
+	err = tx.QueryRow(`SELECT id,content_hash,title,author,canonical_url,content_version,published_at,deleted_at FROM articles WHERE source_id=? AND guid_hash=?`, sourceID, guidHash).
+		Scan(&id, &oldHash, &oldTitle, &oldAuthor, &oldURL, &oldVersion, &oldPublished, &deleted)
 	created := errors.Is(err, sql.ErrNoRows)
 	if err != nil && !created {
 		return UpsertResult{}, err
 	}
 	contentChanged := created || deleted.Valid || oldHash != in.ContentHash
+	newPublished := unixOrZero(in.PublishedAt)
 	metadataChanged := !created && !deleted.Valid &&
-		(oldTitle != in.Title || oldAuthor != in.Author || oldURL != in.URL)
+		(oldTitle != in.Title || oldAuthor != in.Author || oldURL != in.URL || oldPublished != newPublished)
 	version := 1
 	updated := contentChanged || metadataChanged
 	if created {
@@ -191,14 +216,17 @@ func (s *Store) upsertArticleTx(tx *sql.Tx, sourceID string, in ArticleInput) (U
 			in.GUIDPolicy, in.URL, in.Title, in.Author, unixOrZero(in.PublishedAt), unix(in.FetchedAt), in.ContentHash, version, now, id); err != nil {
 			return UpsertResult{}, err
 		}
-	} else {
+	} else if metadataChanged {
 		version = oldVersion
-		// Metadata-only refresh: keep the content version stable.
-		if _, err := tx.Exec(`UPDATE articles SET title=?,author=?,canonical_url=?,fetched_at=?,updated_at=? WHERE id=?`,
-			in.Title, in.Author, in.URL, unix(in.FetchedAt), now, id); err != nil {
+		// Metadata-only refresh: keep the content version stable, but emit a
+		// sync event because title/URL/published_at is part of the article view.
+		if _, err := tx.Exec(`UPDATE articles SET title=?,author=?,canonical_url=?,published_at=?,fetched_at=?,updated_at=? WHERE id=?`,
+			in.Title, in.Author, in.URL, newPublished, unix(in.FetchedAt), now, id); err != nil {
 			return UpsertResult{}, err
 		}
 	}
+	// A completely unchanged item is not touched: in particular, do not move
+	// updated_at without emitting a sync event for that visible change.
 
 	if contentChanged {
 		html, err := s.rewriteImages(tx, id, in.ContentHTML, in.URL, in.Images, now)
@@ -218,7 +246,9 @@ func (s *Store) upsertArticleTx(tx *sql.Tx, sourceID string, in ArticleInput) (U
 	}
 
 	if updated {
-		rows, err := tx.Query(`SELECT user_id FROM subscriptions WHERE source_id=? AND deleted_at IS NULL AND paused=0`, sourceID)
+		rows, err := tx.Query(`SELECT u.id FROM users u
+			WHERE EXISTS (SELECT 1 FROM subscriptions s WHERE s.user_id=u.id AND s.source_id=? AND s.deleted_at IS NULL AND s.paused=0)
+			   OR EXISTS (SELECT 1 FROM user_article_states st WHERE st.user_id=u.id AND st.article_id=? AND st.is_starred=1)`, sourceID, id)
 		if err != nil {
 			return UpsertResult{}, err
 		}
@@ -226,12 +256,16 @@ func (s *Store) upsertArticleTx(tx *sql.Tx, sourceID string, in ArticleInput) (U
 		for rows.Next() {
 			var u string
 			if err := rows.Scan(&u); err != nil {
-				_ = rows.Close() // the scan error is the failure we report
+				closeRows(rows)
 				return UpsertResult{}, err
 			}
 			users = append(users, u)
 		}
-		_ = rows.Close() // read-only cursor; close errors cannot change the result
+		if err := rows.Err(); err != nil {
+			closeRows(rows)
+			return UpsertResult{}, err
+		}
+		closeRows(rows)
 		for _, u := range users {
 			if err := s.emit(tx, u, "article", id, "upsert", now); err != nil {
 				return UpsertResult{}, err
@@ -385,7 +419,7 @@ func (s *Store) ListArticles(f ArticleFilter) (ArticlePage, error) {
 		f.Limit = 50
 	}
 	args := []any{f.UserID, f.UserID}
-	where := []string{"a.deleted_at IS NULL", "(s.id IS NOT NULL OR st.is_starred=1)"}
+	where := []string{"a.deleted_at IS NULL", "(s.id IS NOT NULL AND st.hidden_at IS NULL OR st.is_starred=1)"}
 	if f.FolderID != "" {
 		where = append(where, "s.folder_id=?")
 		args = append(args, f.FolderID)
@@ -524,7 +558,7 @@ func (s *Store) GetArticle(userID, id string) (Article, error) {
 		LEFT JOIN subscriptions s ON s.source_id=a.source_id AND s.user_id=? AND s.deleted_at IS NULL
 		LEFT JOIN article_bodies b ON b.article_id=a.id
 		LEFT JOIN user_article_states st ON st.user_id=? AND st.article_id=a.id
-		WHERE a.id=? AND a.deleted_at IS NULL AND (s.id IS NOT NULL OR st.is_starred=1)`, userID, userID, id)
+		WHERE a.id=? AND a.deleted_at IS NULL AND (s.id IS NOT NULL AND st.hidden_at IS NULL OR st.is_starred=1)`, userID, userID, id)
 	var a Article
 	var subID, folderID sql.NullString
 	var pub, fetch int64
@@ -620,20 +654,36 @@ type StateOutcome struct {
 // and does not roll back the rest of the batch; only a storage failure aborts
 // the whole call.
 func (s *Store) SetArticleStates(userID string, items []StateInput) ([]StateOutcome, int64, error) {
-	now := unix(s.now())
 	tx, err := s.db.Begin()
 	if err != nil {
 		return nil, 0, err
 	}
 	defer func() { _ = tx.Rollback() }()
+	out, maxSeq, err := s.SetArticleStatesTx(tx, userID, items, unix(s.now()))
+	if err != nil {
+		return nil, 0, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, 0, err
+	}
+	return out, maxSeq, nil
+}
+
+// SetArticleStatesTx applies state changes without committing. It lets the
+// HTTP idempotency record share the same transaction as the mutations.
+func (s *Store) SetArticleStatesTx(tx *sql.Tx, userID string, items []StateInput, now int64) ([]StateOutcome, int64, error) {
 	out := make([]StateOutcome, 0, len(items))
 	var maxSeq int64
+	var changedArticleIDs []string
 	for _, item := range items {
 		if item.ArticleID == "" || (item.IsRead == nil && item.IsStarred == nil) {
 			out = append(out, StateOutcome{Err: fmt.Errorf("%w: article_id and at least one state field are required", ErrInvalid)})
 			continue
 		}
 		visible, err := s.articleVisibleTx(tx, userID, item.ArticleID)
+		if item.IsStarred != nil && *item.IsStarred {
+			visible, err = s.articleExistsForUserTx(tx, userID, item.ArticleID)
+		}
 		if err != nil {
 			return nil, 0, err
 		}
@@ -648,22 +698,39 @@ func (s *Store) SetArticleStates(userID string, items []StateInput) ([]StateOutc
 		if seq > maxSeq {
 			maxSeq = seq
 		}
+		changedArticleIDs = append(changedArticleIDs, item.ArticleID)
 		out = append(out, StateOutcome{State: st})
 	}
-	if err := tx.Commit(); err != nil {
+	if err := s.refreshStatsForArticlesTx(tx, now, userID, changedArticleIDs); err != nil {
 		return nil, 0, err
 	}
 	return out, maxSeq, nil
 }
 
 func (s *Store) SetArticleState(userID, articleID string, isRead, isStarred *bool) (ArticleState, int64, error) {
-	now := unix(s.now())
 	tx, err := s.db.Begin()
 	if err != nil {
 		return ArticleState{}, 0, err
 	}
 	defer func() { _ = tx.Rollback() }()
+	st, _, err := s.SetArticleStateTx(tx, userID, articleID, isRead, isStarred, unix(s.now()))
+	if err != nil {
+		return ArticleState{}, 0, err
+	}
+	if err := tx.Commit(); err != nil {
+		return ArticleState{}, 0, err
+	}
+	return st, st.Seq, nil
+}
+
+// SetArticleStateTx applies one state mutation in an existing transaction.
+func (s *Store) SetArticleStateTx(tx *sql.Tx, userID, articleID string, isRead, isStarred *bool, now int64) (ArticleState, int64, error) {
 	visible, err := s.articleVisibleTx(tx, userID, articleID)
+	if isStarred != nil && *isStarred {
+		// Explicitly starring a known hidden article restores it. Other state
+		// changes still require normal visibility.
+		visible, err = s.articleExistsForUserTx(tx, userID, articleID)
+	}
 	if err != nil {
 		return ArticleState{}, 0, err
 	}
@@ -674,7 +741,7 @@ func (s *Store) SetArticleState(userID, articleID string, isRead, isStarred *boo
 	if err != nil {
 		return ArticleState{}, 0, err
 	}
-	if err := tx.Commit(); err != nil {
+	if err := s.refreshStatsForArticlesTx(tx, now, userID, []string{articleID}); err != nil {
 		return ArticleState{}, 0, err
 	}
 	return st, seq, nil
@@ -687,11 +754,20 @@ func (s *Store) articleVisibleTx(tx *sql.Tx, userID, articleID string) (bool, er
 	err := tx.QueryRow(`SELECT COUNT(*) FROM articles a
 		LEFT JOIN subscriptions s ON s.source_id=a.source_id AND s.user_id=? AND s.deleted_at IS NULL
 		LEFT JOIN user_article_states st ON st.user_id=? AND st.article_id=a.id
-		WHERE a.id=? AND a.deleted_at IS NULL AND (s.id IS NOT NULL OR st.is_starred=1)`, userID, userID, articleID).Scan(&visible)
+		WHERE a.id=? AND a.deleted_at IS NULL AND (s.id IS NOT NULL AND st.hidden_at IS NULL OR st.is_starred=1)`, userID, userID, articleID).Scan(&visible)
 	if err != nil {
 		return false, err
 	}
 	return visible > 0, nil
+}
+
+func (s *Store) articleExistsForUserTx(tx *sql.Tx, userID, articleID string) (bool, error) {
+	var visible int
+	err := tx.QueryRow(`SELECT COUNT(*) FROM articles a
+		LEFT JOIN subscriptions s ON s.source_id=a.source_id AND s.user_id=? AND s.deleted_at IS NULL
+		LEFT JOIN user_article_states st ON st.user_id=? AND st.article_id=a.id
+		WHERE a.id=? AND a.deleted_at IS NULL AND (s.id IS NOT NULL OR st.is_starred=1)`, userID, userID, articleID).Scan(&visible)
+	return visible > 0, err
 }
 
 // setArticleStateTx upserts one state row inside an existing transaction. The
@@ -722,8 +798,9 @@ func (s *Store) setArticleStateTx(tx *sql.Tx, userID, articleID string, isRead, 
 	}
 	if exists {
 		version++
-		if _, err := tx.Exec(`UPDATE user_article_states SET is_read=?,is_starred=?,read_at=?,version=?,updated_at=?
-			WHERE user_id=? AND article_id=?`, boolInt(read), boolInt(starred), readAt, version, now, userID, articleID); err != nil {
+		if _, err := tx.Exec(`UPDATE user_article_states SET is_read=?,is_starred=?,read_at=?,
+			hidden_at=CASE WHEN ?=1 THEN NULL ELSE hidden_at END,version=?,updated_at=?
+			WHERE user_id=? AND article_id=?`, boolInt(read), boolInt(starred), readAt, boolInt(starred), version, now, userID, articleID); err != nil {
 			return ArticleState{}, 0, err
 		}
 	} else if _, err := tx.Exec(`INSERT INTO user_article_states(user_id,article_id,is_read,is_starred,read_at,version,updated_at)
@@ -811,6 +888,19 @@ func (s *Store) ArticleAssets(userID, articleID string) ([]Asset, error) {
 	return out, rows.Err()
 }
 
+func (s *Store) AssetRecordByID(id string) (AssetRecord, error) {
+	var a AssetRecord
+	err := s.db.QueryRow(`SELECT m.id,
+		COALESCE((SELECT am.original_url FROM article_media am WHERE am.asset_id=m.id LIMIT 1),''),
+		COALESCE(m.content_type,''),COALESCE(m.storage_key,''),m.bytes,m.sha256
+		FROM media_assets m WHERE m.id=? AND m.deleted_at IS NULL`, id).
+		Scan(&a.ID, &a.OriginalURL, &a.ContentType, &a.StorageKey, &a.Bytes, &a.ETag)
+	if errors.Is(err, sql.ErrNoRows) {
+		return AssetRecord{}, ErrNotFound
+	}
+	return a, err
+}
+
 func (s *Store) AssetForServe(userID, id string) (AssetRecord, error) {
 	var a AssetRecord
 	err := s.db.QueryRow(`SELECT m.id,am.original_url,COALESCE(m.content_type,''),COALESCE(m.storage_key,''),m.bytes,m.sha256
@@ -819,7 +909,7 @@ func (s *Store) AssetForServe(userID, id string) (AssetRecord, error) {
 			SELECT 1 FROM articles a
 			LEFT JOIN subscriptions s ON s.source_id=a.source_id AND s.user_id=? AND s.deleted_at IS NULL
 			LEFT JOIN user_article_states st ON st.user_id=? AND st.article_id=a.id
-			WHERE a.id=am.article_id AND a.deleted_at IS NULL AND (s.id IS NOT NULL OR st.is_starred=1)
+			WHERE a.id=am.article_id AND a.deleted_at IS NULL AND (s.id IS NOT NULL AND st.hidden_at IS NULL OR st.is_starred=1)
 		) LIMIT 1`, id, userID, userID).
 		Scan(&a.ID, &a.OriginalURL, &a.ContentType, &a.StorageKey, &a.Bytes, &a.ETag)
 	if errors.Is(err, sql.ErrNoRows) {

@@ -94,6 +94,8 @@ func (s *Store) migrate() error {
 			{5, s.migrateV5},
 			{6, s.migrateV6},
 			{7, s.migrateV7},
+			{8, s.migrateV8},
+			{9, s.migrateV9},
 		}
 		for _, step := range steps {
 			if version >= step.version {
@@ -232,6 +234,52 @@ func (s *Store) migrateV7() error {
 		return fmt.Errorf("create articles_global_sort_idx: %w", err)
 	}
 	if _, err := tx.Exec(`INSERT INTO schema_migrations(version,applied_at) VALUES(7,?)`, unix(s.now())); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (s *Store) migrateV9() error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.Exec(`CREATE INDEX IF NOT EXISTS websub_subscriptions_topic_url_idx ON websub_subscriptions(topic_url)`); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`INSERT INTO schema_migrations(version,applied_at) VALUES(9,?)`, unix(s.now())); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (s *Store) migrateV8() error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.Exec(`CREATE TABLE IF NOT EXISTS sync_snapshot_articles (
+		snapshot_id TEXT NOT NULL REFERENCES sync_snapshots(id) ON DELETE CASCADE,
+		article_id TEXT NOT NULL,
+		sort_ts INTEGER NOT NULL,
+		PRIMARY KEY(snapshot_id,article_id)
+	) STRICT`); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`CREATE INDEX IF NOT EXISTS sync_snapshot_articles_page_idx
+		ON sync_snapshot_articles(snapshot_id,sort_ts DESC,article_id DESC)`); err != nil {
+		return err
+	}
+	if ok, err := s.columnExists(tx, "user_article_states", "hidden_at"); err != nil {
+		return err
+	} else if !ok {
+		if _, err := tx.Exec(`ALTER TABLE user_article_states ADD COLUMN hidden_at INTEGER`); err != nil {
+			return err
+		}
+	}
+	if _, err := tx.Exec(`INSERT INTO schema_migrations(version,applied_at) VALUES(8,?)`, unix(s.now())); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -635,34 +683,34 @@ func (s *Store) CreateAPIToken(userID, name string, scopes string, ttl time.Dura
 }
 
 func (s *Store) UserByAPIToken(token string) (User, error) {
-	u, _, err := s.UserAndTokenByAPIToken(token)
+	u, _, _, err := s.UserAndTokenByAPIToken(token)
 	return u, err
 }
 
 // UserAndTokenByAPIToken also returns the token id, used to keep the current
 // device signed in when the password changes.
-func (s *Store) UserAndTokenByAPIToken(token string) (User, string, error) {
+func (s *Store) UserAndTokenByAPIToken(token string) (User, string, string, error) {
 	var u User
 	var created, lastUsed int64
-	var tokenID string
-	err := s.db.QueryRow(`SELECT u.id,u.email,u.role,u.status,u.quota_bytes,u.created_at,t.id,COALESCE(t.last_used_at,0)
+	var tokenID, scopes string
+	err := s.db.QueryRow(`SELECT u.id,u.email,u.role,u.status,u.quota_bytes,u.created_at,t.id,COALESCE(t.last_used_at,0),t.scopes
 		FROM api_tokens t JOIN users u ON u.id=t.user_id
 		WHERE t.token_hash=? AND t.revoked_at IS NULL AND (t.expires_at IS NULL OR t.expires_at>?)
 		  AND u.deleted_at IS NULL AND u.status='active'`,
 		hashToken(token), unix(s.now())).
-		Scan(&u.ID, &u.Email, &u.Role, &u.Status, &u.Quota, &created, &tokenID, &lastUsed)
+		Scan(&u.ID, &u.Email, &u.Role, &u.Status, &u.Quota, &created, &tokenID, &lastUsed, &scopes)
 	if errors.Is(err, sql.ErrNoRows) {
-		return User{}, "", ErrNotFound
+		return User{}, "", "", ErrNotFound
 	}
 	if err != nil {
-		return User{}, "", err
+		return User{}, "", "", err
 	}
 	u.CreatedAt = fromUnix(created)
 	now := unix(s.now())
 	if now-lastUsed > 300 {
 		_, _ = s.db.Exec(`UPDATE api_tokens SET last_used_at=? WHERE id=?`, now, tokenID)
 	}
-	return u, tokenID, nil
+	return u, tokenID, scopes, nil
 }
 
 func (s *Store) RevokeToken(userID, tokenID string) error {
@@ -719,7 +767,11 @@ func (s *Store) CreateFolder(userID, name string, position int) (Folder, error) 
 }
 
 func (s *Store) ListFolders(userID string) ([]Folder, error) {
-	rows, err := s.db.Query(`SELECT id,name,position,version,created_at,updated_at FROM folders
+	return listFoldersTx(s.db, userID)
+}
+
+func listFoldersTx(q queryer, userID string) ([]Folder, error) {
+	rows, err := q.Query(`SELECT id,name,position,version,created_at,updated_at FROM folders
 		WHERE user_id=? AND deleted_at IS NULL ORDER BY position, name`, userID)
 	if err != nil {
 		return nil, err
@@ -768,13 +820,23 @@ func (s *Store) UpdateFolder(userID, id string, name *string, position *int, exp
 	if position != nil {
 		f.Position = *position
 	}
+	expected := f.Version
 	f.Version++
-	if _, err := tx.Exec(`UPDATE folders SET name=?,position=?,version=?,updated_at=? WHERE id=? AND user_id=?`,
-		f.Name, f.Position, f.Version, now, id, userID); err != nil {
+	res, err := tx.Exec(`UPDATE folders SET name=?,position=?,version=?,updated_at=?
+		WHERE id=? AND user_id=? AND deleted_at IS NULL AND version=?`,
+		f.Name, f.Position, f.Version, now, id, userID, expected)
+	if err != nil {
 		if strings.Contains(err.Error(), "UNIQUE") {
 			return Folder{}, ErrExists
 		}
 		return Folder{}, err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return Folder{}, err
+	}
+	if n == 0 {
+		return Folder{}, ErrConflict
 	}
 	if err := s.emit(tx, userID, "folder", id, "upsert", now); err != nil {
 		return Folder{}, err
@@ -865,14 +927,26 @@ type SyncStatus struct {
 }
 
 func (s *Store) SyncStatus(userID string) (SyncStatus, error) {
+	status, err := syncStatusTx(s.db, userID)
+	if err != nil {
+		return SyncStatus{}, err
+	}
+	status.ServerTime = s.now().UTC()
+	return status, nil
+}
+
+type rowQuerier interface {
+	QueryRow(query string, args ...any) *sql.Row
+}
+
+func syncStatusTx(q rowQuerier, userID string) (SyncStatus, error) {
 	var next, oldest int64
-	err := s.db.QueryRow(`SELECT next_seq,oldest_retained_seq FROM user_sync_state WHERE user_id=?`, userID).Scan(&next, &oldest)
+	err := q.QueryRow(`SELECT next_seq,oldest_retained_seq FROM user_sync_state WHERE user_id=?`, userID).Scan(&next, &oldest)
 	if errors.Is(err, sql.ErrNoRows) {
-		return SyncStatus{CurrentSeq: 0, OldestRetainedSeq: 1, ServerTime: s.now().UTC()}, nil
+		return SyncStatus{CurrentSeq: 0, OldestRetainedSeq: 1}, nil
 	}
 	if err != nil {
 		return SyncStatus{}, err
 	}
-	current := next - 1
-	return SyncStatus{CurrentSeq: current, OldestRetainedSeq: oldest, ServerTime: s.now().UTC()}, nil
+	return SyncStatus{CurrentSeq: next - 1, OldestRetainedSeq: oldest}, nil
 }

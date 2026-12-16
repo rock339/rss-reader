@@ -3,10 +3,12 @@ package server
 import (
 	"context"
 	"encoding/xml"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"strings"
+	"sync"
 
 	"rssreader/internal/store"
 )
@@ -36,6 +38,7 @@ type opmlOutline struct {
 }
 
 func (s *Server) handleImportOPML(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, 15<<20)
 	if err := r.ParseMultipartForm(8 << 20); err != nil {
 		writeProblem(w, r, http.StatusBadRequest, "invalid_request", "invalid multipart form", nil)
 		return
@@ -72,14 +75,14 @@ func (s *Server) handleImportOPML(w http.ResponseWriter, r *http.Request) {
 	var walk func(outlines []opmlOutline, parent *string)
 	walk = func(outlines []opmlOutline, parent *string) {
 		for _, o := range outlines {
-			if result.Imported+result.Skipped >= 1000 {
+			if result.Imported+result.Skipped+len(result.Errors) >= 1000 {
 				result.Errors = append(result.Errors, opmlImportError{Message: "import limit of 1000 entries reached"})
 				return
 			}
 			if strings.TrimSpace(o.XMLURL) != "" {
 				sub, err := s.store.CreateSubscription(u.ID, store.CreateSubscriptionParams{URL: o.XMLURL, FolderID: parent, Title: o.Title})
 				if err != nil {
-					if err == store.ErrExists {
+					if errors.Is(err, store.ErrExists) {
 						result.Skipped++
 					} else {
 						result.Errors = append(result.Errors, opmlImportError{URL: o.XMLURL, Title: o.Title, Message: err.Error()})
@@ -105,7 +108,7 @@ func (s *Server) handleImportOPML(w http.ResponseWriter, r *http.Request) {
 			if !ok {
 				f, err := s.store.CreateFolder(u.ID, name, len(folders))
 				if err != nil {
-					if err == store.ErrExists {
+					if errors.Is(err, store.ErrExists) {
 						id = folders[name]
 					} else {
 						result.Errors = append(result.Errors, opmlImportError{Title: name, Message: err.Error()})
@@ -121,9 +124,27 @@ func (s *Server) handleImportOPML(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	walk(doc.Body.Outlines, folderPtr)
-	for _, id := range importedSubs {
-		go func(id string) { _, _ = s.refreshSubscription(context.Background(), u.ID, id) }(id)
-	}
+	s.startBackground(func(ctx context.Context) {
+		sem := make(chan struct{}, 4)
+		var wg sync.WaitGroup
+		for _, id := range importedSubs {
+			if ctx.Err() != nil {
+				break
+			}
+			wg.Add(1)
+			go func(id string) {
+				defer wg.Done()
+				select {
+				case sem <- struct{}{}:
+				case <-ctx.Done():
+					return
+				}
+				defer func() { <-sem }()
+				_, _ = s.refreshSubscription(ctx, u.ID, id)
+			}(id)
+		}
+		wg.Wait()
+	})
 	writeJSON(w, http.StatusOK, result)
 }
 
